@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TL-DR CN · 中国科技新闻简报</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body data-default-email="{{ default_email }}">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark">简</div>
+        <div>
+          <h1>TL-DR CN <span class="brand-tag">中文科技简报</span></h1>
+          <p class="brand-sub">人工智能 · 网络安全与密码学 · 区块链 · 芯片半导体 · 中国科技</p>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div class="provider-pill" id="providerPill" title="当前摘要引擎">
+          <span class="dot"></span>
+          <span id="providerLabel">检测引擎中...</span>
+        </div>
+
+        <button class="btn btn-secondary" id="openEmailBtn" title="发送中文科技新闻邮件简报">
+          📧 发送邮件简报
+        </button>
+        <button class="btn btn-ghost" id="openDigestBtn" title="导出 RSA-2048 签名简报">
+          🔐 RSA 签名
+        </button>
+        <button class="btn btn-primary" id="fetchNowBtn">
+          ⚡ 抓取最新资讯
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 即时摘要输入框 -->
+    <section class="analyzer-card">
+      <div class="analyzer-header">
+        <div>
+          <h2>即时 TL;DR 摘要分析</h2>
+          <p class="muted">粘贴任意中文科技文章链接或正文，自动抓取、生成中文核心摘要、主题分类及情绪评分。</p>
+        </div>
+      </div>
+      <div class="analyzer-form">
+        <textarea
+          id="analyzeInput"
+          rows="2"
+          placeholder="粘贴新闻网址（例如 https://www.solidot.org/...）或直接粘贴中文文章正文..."
+        ></textarea>
+        <div class="analyzer-actions">
+          <label class="checkbox-label">
+            <input type="checkbox" id="analyzeForce" />
+            强制重新生成新版本
+          </label>
+          <button class="btn btn-accent" id="analyzeBtn">生成中文摘要</button>
+        </div>
+      </div>
+      <div id="analyzeFeedback" class="feedback hidden"></div>
+    </section>
+
+    <!-- 数据概览 -->
+    <section class="stats-grid" id="statsGrid">
+      <div class="stat-card">
+        <span class="stat-label">已收录资讯</span>
+        <strong class="stat-value" id="statTotal">0</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">积极 / 中性 / 警示</span>
+        <strong class="stat-value stat-sent" id="statSentiment">0 / 0 / 0</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">收件邮箱</span>
+        <strong class="stat-value stat-email" id="statEmail">{{ default_email }}</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">RSA 密钥指纹</span>
+        <strong class="stat-value mono" id="statKeyFp">—</strong>
+      </div>
+    </section>
+
+    <!-- 分类筛选与关键词抓取 -->
+    <section class="toolbar">
+      <div class="topic-tabs" id="topicTabs">
+        <button class="tab active" data-topic="all">全部资讯</button>
+        {% for key, meta in topics.items() %}
+        <button class="tab" data-topic="{{ key }}">{{ meta.label_zh }}</button>
+        {% endfor %}
+        <button class="tab" data-topic="bookmarked">★ 我的收藏</button>
+      </div>
+
+      <div class="filter-row">
+        <input
+          type="search"
+          id="searchInput"
+          class="input-control"
+          placeholder="搜索已收录新闻（如 DeepSeek、RSA、比特币、漏洞、芯片）..."
+        />
+        <select id="sentimentFilter" class="input-control">
+          <option value="all">全部情绪</option>
+          <option value="positive">积极</option>
+          <option value="neutral">中性</option>
+          <option value="negative">警示/负面</option>
+        </select>
+        <select id="sourceFilter" class="input-control">
+          <option value="all">全部来源</option>
+          {% for s in sources %}
+          <option value="{{ s.id }}">{{ s.name }}</option>
+          {% endfor %}
+          <option value="custom">手动摘要</option>
+        </select>
+        <div class="custom-fetch-group">
+          <input
+            type="text"
+            id="keywordFetchInput"
+            class="input-control"
+            placeholder="实时抓关键词（如 量子密码 / 比特币）"
+          />
+          <button class="btn btn-secondary" id="keywordFetchBtn">实时抓取</button>
+        </div>
+      </div>
+    </section>
+
+    <div id="statusBanner" class="banner hidden"></div>
+
+    <!-- 新闻列表 -->
+    <section id="articlesContainer" class="articles-grid">
+      <div class="empty-state">
+        <h3>正在加载新闻列表...</h3>
+      </div>
+    </section>
+  </main>
+
+  <!-- 发送邮件简报弹窗 -->
+  <div id="emailModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" id="closeEmailBackdrop"></div>
+    <div class="modal-content modal-wide">
+      <div class="modal-header">
+        <h3>📧 发送 TL-DR CN 邮件简报</h3>
+        <button class="icon-btn" id="closeEmailBtn" aria-label="关闭">✕</button>
+      </div>
+
+      <div id="smtpStatusBox" class="feedback">正在检查邮箱配置...</div>
+
+      <div class="email-form-grid">
+        <label class="field-group">
+          <span>收件邮箱</span>
+          <input type="email" id="emailToInput" class="input-control" value="{{ default_email }}" />
+        </label>
+        <label class="field-group">
+          <span>每封条数</span>
+          <input type="number" id="emailLimitInput" class="input-control" value="5" min="1" max="30" />
+        </label>
+      </div>
+
+      <div class="modal-actions">
+        <button class="btn btn-secondary" id="previewEmailBtn">👁 预览当前邮件</button>
+        <button class="btn btn-primary" id="sendEmailBtn">📨 发送单封当前列表</button>
+        <button class="btn btn-accent" id="fetchAndSendEmailBtn">📬 抓取并发送全部 5 封主题专刊</button>
+      </div>
+
+      <div id="emailFeedback" class="feedback hidden"></div>
+      <iframe id="emailPreviewFrame" class="email-preview hidden" title="邮件预览"></iframe>
+    </div>
+  </div>
+
+  <!-- RSA 签名弹窗 -->
+  <div id="digestModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" id="closeDigestBackdrop"></div>
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3>🔐 RSA-2048 签名简报</h3>
+        <button class="icon-btn" id="closeDigestBtn" aria-label="关闭">✕</button>
+      </div>
+      <p class="muted">
+        将当前筛选的新闻简报导出为规范 JSON，并使用本地 <strong>RSA-2048-PSS + SHA-256</strong> 私钥签名，用于防篡改校验。
+      </p>
+      <div class="modal-actions">
+        <button class="btn btn-primary" id="generateDigestBtn">生成并签名</button>
+        <button class="btn btn-secondary" id="verifyDigestBtn" disabled>校验签名</button>
+        <button class="btn btn-ghost" id="copyDigestBtn" disabled>复制 JSON</button>
+      </div>
+      <div id="verifyResult" class="feedback hidden"></div>
+      <pre id="digestOutput" class="code-box">点击“生成并签名”导出带数字签名的中文简报。</pre>
+    </div>
+  </div>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

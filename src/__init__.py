@@ -1,0 +1,1 @@
+"""NewsFetch CN core package."""

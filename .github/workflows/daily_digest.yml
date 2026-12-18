@@ -1,0 +1,58 @@
+name: TL-DR CN Daily 5-Email Digest (Before 9 AM PST)
+
+on:
+  schedule:
+    # 15:30 UTC = 7:30 AM PST (8:30 AM PDT)
+    # Runs comfortably before 9:00 AM Pacific Time year-round, even with GitHub cron jitter.
+    - cron: "30 15 * * *"
+  workflow_dispatch:
+    inputs:
+      per_edition:
+        description: "Articles per themed email (default: 5)"
+        required: false
+        default: "5"
+      dry_run:
+        description: "Preview in logs without sending emails (true/false)"
+        required: false
+        default: "false"
+
+jobs:
+  send-daily-editions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Fetch Chinese tech news and send 5 themed TL-DR CN emails
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST || 'smtp.gmail.com' }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT || '465' }}
+          SMTP_USE_SSL: "true"
+          SMTP_USER: ${{ secrets.SMTP_USER || 's314liu@gmail.com' }}
+          SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO || 's314liu@gmail.com' }}
+          AI_PROVIDER: ${{ secrets.AI_PROVIDER || 'auto' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || 'gemini-2.5-flash' }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL || 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1' }}
+          OPENAI_MODEL: ${{ secrets.OPENAI_MODEL || 'deepseek-v4.1-flash-1214,qwen4-35b-a3b,glm-5.4,qwen4-max,kimi-k3.1-pro' }}
+          DEFAULT_LANG: "zh"
+        run: |
+          PER_ED="${{ github.event.inputs.per_edition || '5' }}"
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            python send_digest.py --per-edition "$PER_ED" --dry-run
+          else
+            python send_digest.py --per-edition "$PER_ED"
+          fi
