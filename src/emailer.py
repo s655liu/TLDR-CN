@@ -6,7 +6,9 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr
 import html
+import re
 import smtplib
+import ssl
 import time
 from typing import Any, Dict, List, Optional
 
@@ -189,25 +191,71 @@ def build_digest_email(
     }
 
 
-def _send_via_smtp(recipient: str, subject: str, plain_text: str, html_body: str) -> None:
+def _build_mime_message(recipient: str, subject: str, plain_text: str, html_body: str) -> MIMEMultipart:
     msg = MIMEMultipart("alternative")
     msg["Subject"] = Header(subject, "utf-8")
     msg["From"] = formataddr((str(Header("TL-DR CN", "utf-8")), Config.EMAIL_FROM))
     msg["To"] = recipient
     msg.attach(MIMEText(plain_text, "plain", "utf-8"))
     msg.attach(MIMEText(html_body, "html", "utf-8"))
+    return msg
 
-    if Config.SMTP_USE_SSL:
-        with smtplib.SMTP_SSL(Config.SMTP_HOST, Config.SMTP_PORT, timeout=20) as server:
-            server.login(Config.SMTP_USER, Config.SMTP_APP_PASSWORD)
-            server.sendmail(Config.EMAIL_FROM, [recipient], msg.as_string())
+
+def _deliver_once(host: str, port: int, use_ssl: bool, user: str, password: str, recipient: str, raw_msg: str) -> None:
+    ctx = ssl.create_default_context()
+    if use_ssl:
+        with smtplib.SMTP_SSL(host, port, timeout=25, context=ctx) as server:
+            server.ehlo()
+            server.login(user, password)
+            server.sendmail(Config.EMAIL_FROM, [recipient], raw_msg)
     else:
-        with smtplib.SMTP(Config.SMTP_HOST, Config.SMTP_PORT, timeout=20) as server:
+        with smtplib.SMTP(host, port, timeout=25) as server:
             server.ehlo()
-            server.starttls()
+            server.starttls(context=ctx)
             server.ehlo()
-            server.login(Config.SMTP_USER, Config.SMTP_APP_PASSWORD)
-            server.sendmail(Config.EMAIL_FROM, [recipient], msg.as_string())
+            server.login(user, password)
+            server.sendmail(Config.EMAIL_FROM, [recipient], raw_msg)
+
+
+def _send_via_smtp(recipient: str, subject: str, plain_text: str, html_body: str) -> None:
+    password = re.sub(r"\s+", "", Config.SMTP_APP_PASSWORD or "")
+    if not password.isascii():
+        raise RuntimeError(
+            "SMTP_APP_PASSWORD 包含非 ASCII 字符，请重新从 Google 应用专用密码页面复制 16 位纯英文字母密码。"
+        )
+
+    msg = _build_mime_message(recipient, subject, plain_text, html_body)
+    raw_msg = msg.as_string()
+
+    # Try configured transport first, then automatically fall back between STARTTLS:587 and SSL:465 for Gmail
+    attempts = [(Config.SMTP_HOST, Config.SMTP_PORT, Config.SMTP_USE_SSL)]
+    if Config.SMTP_HOST == "smtp.gmail.com":
+        alt = (Config.SMTP_HOST, 465, True) if not Config.SMTP_USE_SSL else (Config.SMTP_HOST, 587, False)
+        if alt not in attempts:
+            attempts.append(alt)
+
+    last_err: Optional[Exception] = None
+    for idx, (host, port, use_ssl) in enumerate(attempts):
+        try:
+            _deliver_once(host, port, use_ssl, Config.SMTP_USER, password, recipient, raw_msg)
+            return
+        except smtplib.SMTPAuthenticationError as exc:
+            raise RuntimeError(
+                f"Gmail 登录被拒绝 ({exc.smtp_code})：请确认 GitHub Secret SMTP_APP_PASSWORD 是 "
+                f"{Config.SMTP_USER} 账号生成的 16 位 Google 应用专用密码（不是 Gmail 登录密码）。"
+            ) from exc
+        except (smtplib.SMTPServerDisconnected, smtplib.SMTPConnectError, OSError) as exc:
+            last_err = exc
+            if idx < len(attempts) - 1:
+                time.sleep(1.0)
+                continue
+            hint = ""
+            if Config.SMTP_HOST == "smtp.gmail.com" and len(password) != 16:
+                hint = "（提示：Google 应用专用密码应为 16 位英文字母，请检查 GitHub Secret SMTP_APP_PASSWORD 是否填写正确。）"
+            raise RuntimeError(f"SMTP 连接中断 ({host}:{port}): {exc}{hint}") from exc
+
+    if last_err:
+        raise last_err
 
 
 def send_digest_email(

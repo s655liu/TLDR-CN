@@ -1,6 +1,7 @@
 """Central configuration and Chinese tech news source definitions for TL-DR CN."""
 
 import os
+import re
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -32,12 +33,12 @@ class Config:
     DEFAULT_LANG = os.getenv("DEFAULT_LANG", "zh").strip().lower()
     REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "12"))
 
-    # Email digest (Gmail SMTP by default)
+    # Email digest (Gmail SMTP: port 587 STARTTLS with automatic 465 SSL fallback)
     SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
-    SMTP_PORT = int(os.getenv("SMTP_PORT", "465"))
-    SMTP_USE_SSL = os.getenv("SMTP_USE_SSL", "true").lower() in ("1", "true", "yes")
+    SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
+    SMTP_USE_SSL = os.getenv("SMTP_USE_SSL", "false").lower() in ("1", "true", "yes")
     SMTP_USER = os.getenv("SMTP_USER", "s314liu@gmail.com").strip()
-    SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD", "").replace(" ", "").strip()
+    SMTP_APP_PASSWORD = re.sub(r"\s+", "", os.getenv("SMTP_APP_PASSWORD", ""))
     EMAIL_TO = os.getenv("EMAIL_TO", "s314liu@gmail.com").strip()
     EMAIL_FROM = os.getenv("EMAIL_FROM", "").strip() or SMTP_USER
 
