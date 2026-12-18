@@ -1,6 +1,6 @@
 # TL-DR CN · 中国科技新闻简报
 
-一个受 `../TL-DR` 启发的**纯中文中国科技新闻抓取、AI 摘要与每日 5 封主题邮件简报平台**，基于 Python / Flask + SQLite + Gmail SMTP + GitHub Actions 构建，每天 **太平洋时间上午 9:00（9:00 AM PST）前** 自动将 5 封精选中文科技专刊发送至 `s314liu@gmail.com`。
+一个受 `../TL-DR` 启发的**纯中文中国科技新闻抓取、AI 摘要与每日 5 封主题邮件简报平台**，基于 Python / Flask + SQLite + Gmail SMTP + GitHub Actions 构建，每天 **太平洋夏令时间上午 9:00（9:00 AM PDT）前** 自动将 5 封精选中文科技专刊发送至 `s314liu@gmail.com`。
 
 ## 每日 5 封主题专刊（类似 TLDR Newsletter）
 
@@ -14,7 +14,7 @@
 
 ## 云端自动发送配置（GitHub Actions，电脑关机也能自动发）
 
-工作流文件已内置于 [.github/workflows/daily_digest.yml](.github/workflows/daily_digest.yml)，定时为 **`30 15 * * *`（15:30 UTC = 7:30 AM PST / 8:30 AM PDT）**，确保全年在 **9:00 AM PST 之前**稳定送达。
+工作流文件已内置于 [.github/workflows/daily_digest.yml](.github/workflows/daily_digest.yml)，定时为 **`15 15 * * *`（15:15 UTC = 8:15 AM PDT）**，避开整点/半点队列高峰，确保每天在 **9:00 AM PDT 之前**稳定送达。
 
 ### 只需 3 步开启自动发邮件：
 

@@ -37,7 +37,7 @@ class Config:
     SMTP_PORT = int(os.getenv("SMTP_PORT", "465"))
     SMTP_USE_SSL = os.getenv("SMTP_USE_SSL", "true").lower() in ("1", "true", "yes")
     SMTP_USER = os.getenv("SMTP_USER", "s314liu@gmail.com").strip()
-    SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD", "").strip()
+    SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD", "").replace(" ", "").strip()
     EMAIL_TO = os.getenv("EMAIL_TO", "s314liu@gmail.com").strip()
     EMAIL_FROM = os.getenv("EMAIL_FROM", "").strip() or SMTP_USER
 

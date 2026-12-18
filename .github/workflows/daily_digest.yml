@@ -1,10 +1,10 @@
-name: TL-DR CN Daily 5-Email Digest (Before 9 AM PST)
+name: TL-DR CN Daily 5-Email Digest (Before 9 AM PDT)
 
 on:
   schedule:
-    # 15:30 UTC = 7:30 AM PST (8:30 AM PDT)
-    # Runs comfortably before 9:00 AM Pacific Time year-round, even with GitHub cron jitter.
-    - cron: "30 15 * * *"
+    # 15:15 UTC = 8:15 AM PDT (UTC-7)
+    # Off-peak minute avoids GitHub cron congestion and delivers all 5 emails before 9:00 AM PDT.
+    - cron: "15 15 * * *"
   workflow_dispatch:
     inputs:
       per_edition:
@@ -23,10 +23,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: "pip"

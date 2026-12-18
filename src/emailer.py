@@ -173,7 +173,7 @@ def build_digest_email(
     <div style="background:#f8fafc;padding:18px;border:1px solid #e2e8f0;border-top:none;border-radius:0 0 12px 12px;">
       {''.join(cards_html) if cards_html else '<p style="color:#64748b;text-align:center;">本期暂无新收录文章。</p>'}
       <div style="text-align:center;color:#94a3b8;font-size:12px;margin-top:16px;padding-top:12px;border-top:1px solid #e2e8f0;">
-        由 <strong>TL-DR CN</strong> 自动抓取并生成中文摘要 · 每日 9:00 AM PST 前送达
+        由 <strong>TL-DR CN</strong> 自动抓取并生成中文摘要 · 每日 9:00 AM PDT 前送达
         {footer_crypto}
       </div>
     </div>
