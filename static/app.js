@@ -16,6 +16,8 @@
     crypto: "比特币 / 区块链",
     chips: "芯片 / 半导体",
     tech: "中国科技",
+    carney_economy: "卡尼·经济财政",
+    carney_policy: "卡尼·新政外交",
   };
 
   const SENTIMENT_LABELS = {
@@ -514,7 +516,7 @@
     const btn = els.fetchAndSendEmailBtn;
     const orig = btn.textContent;
     btn.disabled = true;
-    btn.textContent = "抓取并发送 5 封专刊中...";
+    btn.textContent = "抓取并发送 7 封专刊中...";
     els.emailFeedback.classList.add("hidden");
 
     try {

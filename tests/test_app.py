@@ -53,6 +53,15 @@ def test_topic_classification_chinese_ai_security_crypto():
     assert "crypto" not in topics_plain
     assert "ai" not in topics_plain
     assert "cybersecurity" not in topics_plain
+    assert "carney_economy" not in topics_plain
+    assert "carney_policy" not in topics_plain
+
+    # Mark Carney classification (economy vs policy)
+    topics_carney_econ = classify_topics("Mark Carney unveils new federal budget and tariff response plan", "")
+    assert topics_carney_econ[0] == "carney_economy"
+
+    topics_carney_pol = classify_topics("Mark Carney announces new Arctic defense and climate policy bill", "")
+    assert topics_carney_pol[0] == "carney_policy"
 
 
 def test_offline_nlp_chinese_summarization_and_sentiment():
@@ -146,14 +155,15 @@ def test_email_preview_and_send_mocked_smtp(client, monkeypatch):
     assert args[1] == ["s314liu@gmail.com"]
 
 
-def test_send_daily_five_editions_deduplicated(client, monkeypatch):
+def test_send_daily_seven_editions_with_carney_isolation(client, monkeypatch):
     samples = [
         "DeepSeek 发布新一代开源大模型，中国人工智能推理性能再创新高。",
         "研究发现某 RSA-2048 加密库存在侧信道漏洞，后量子密码迁移加速。",
         "比特币与区块链零知识证明方案在中国开源社区发布重大升级。",
         "国产高端 GPU 与芯片半导体光刻机产业链迎来新突破。",
         "中国云计算与鸿蒙操作系统生态开发者大会今日开幕。",
-        "通义千问开源最新多模态智能体模型，算力成本大幅下降。",
+        "Mark Carney outlines new economic budget, housing tax cuts and US tariff response plan.",
+        "Mark Carney introduces new Arctic defense, climate energy and foreign policy agenda in Ottawa.",
     ]
     for s in samples:
         client.post("/api/analyze", json={"input_data": s, "use_llm": False})
@@ -176,10 +186,10 @@ def test_send_daily_five_editions_deduplicated(client, monkeypatch):
     assert resp.status_code == 200
     data = resp.get_json()
     assert data["success"] is True
-    assert data["total_editions"] == 5
-    assert data["editions_sent"] == 5
-    assert data["total_articles"] == 5
-    assert mock_smtp_instance.sendmail.call_count == 5
+    assert data["total_editions"] == 7
+    assert data["editions_sent"] == 7
+    assert data["total_articles"] == 7
+    assert mock_smtp_instance.sendmail.call_count == 7
 
 
 def test_rsa_digest_signing_and_tamper_detection(client):

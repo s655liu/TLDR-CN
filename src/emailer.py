@@ -301,27 +301,38 @@ def select_daily_edition_articles(
     db: Any,
     per_edition: int = 5,
 ) -> List[Dict[str, Any]]:
-    """Build 5 deduplicated themed editions (each with up to `per_edition` articles)."""
+    """Build deduplicated themed editions with strict group isolation (CN Tech vs Mark Carney)."""
     used_urls = set()
     editions_out: List[Dict[str, Any]] = []
+    carney_topics = {"carney_economy", "carney_policy"}
+
+    def _matches_group(art: Dict[str, Any], group: str) -> bool:
+        art_topics = set(art.get("topics") or [])
+        is_carney = bool(art_topics & carney_topics)
+        return is_carney if group == "carney" else (not is_carney)
 
     for idx, ed in enumerate(DAILY_EDITIONS, 1):
         topic = ed["topic"]
+        group = ed.get("group", "tech")
         candidates = db.list_articles(topic=topic, limit=per_edition * 4)
         picked: List[Dict[str, Any]] = []
         for art in candidates:
-            if art["url"] in used_urls:
+            if art["url"] in used_urls or not _matches_group(art, group):
                 continue
             used_urls.add(art["url"])
             picked.append(art)
             if len(picked) >= per_edition:
                 break
 
-        # If a niche topic has fewer fresh items than per_edition, backfill with unused recent tech stories
+        # Backfill strictly within the same group (tech stays tech, Mark Carney stays Mark Carney)
         if len(picked) < per_edition:
-            fallback_pool = db.list_articles(topic="all", limit=60)
+            if group == "carney":
+                other_topic = "carney_policy" if topic == "carney_economy" else "carney_economy"
+                fallback_pool = db.list_articles(topic=other_topic, limit=40)
+            else:
+                fallback_pool = db.list_articles(topic="all", limit=80)
             for art in fallback_pool:
-                if art["url"] in used_urls:
+                if art["url"] in used_urls or not _matches_group(art, group):
                     continue
                 used_urls.add(art["url"])
                 picked.append(art)
@@ -333,6 +344,7 @@ def select_daily_edition_articles(
                 "edition_index": idx,
                 "edition_total": len(DAILY_EDITIONS),
                 "topic": topic,
+                "group": group,
                 "name_zh": ed["name_zh"],
                 "articles": picked,
             }

@@ -175,16 +175,18 @@ def analyze_offline(title: str, text: str, seed_topics: Optional[List[str]] = No
 def _build_llm_prompt(title: str, text: str) -> str:
     snippet = text[:4500]
     return (
-        "你是一位精炼的中文科技新闻分析师，专注中国科技、人工智能（AI/大模型）、"
-        "网络安全与密码学（RSA/后量子密码/漏洞）、比特币与区块链、芯片半导体。\n"
-        "请阅读下方新闻并严格返回纯 JSON（不要包含 markdown 代码块），结构如下：\n"
+        "你是一位精炼的中文新闻分析师，专注以下两大领域：\n"
+        "1. 中国科技：人工智能（AI/大模型）、网络安全与密码学（RSA/后量子密码/漏洞）、比特币与区块链、芯片半导体。\n"
+        "2. 加拿大总理马克·卡尼（Mark Carney）的新计划、经济财政、关税贸易、住房、气候能源、国防与外交政策。\n"
+        "请阅读下方新闻（若原文为英文，请直接用流畅自然的简体中文撰写摘要与要点）并严格返回纯 JSON（不要包含 markdown 代码块），结构如下：\n"
         "{\n"
         '  "summary_zh": "1-2句凝练的简体中文 TL;DR 核心摘要",\n'
-        '  "key_points": ["核心要点1", "核心要点2", "核心要点3"],\n'
-        '  "topics": ["从以下集合中选1-3个: ai, cybersecurity, crypto, chips, tech"],\n'
+        '  "key_points": ["中文核心要点1", "中文核心要点2", "中文核心要点3"],\n'
+        '  "topics": ["从以下集合中选1-3个: ai, cybersecurity, crypto, chips, tech, carney_economy, carney_policy"],\n'
         '  "sentiment": "positive | neutral | negative",\n'
         '  "sentiment_scores": {"positive": 0.0, "neutral": 0.0, "negative": 0.0}\n'
         "}\n"
+        "注意：只有明确涉及马克·卡尼（Mark Carney）的新闻才使用 carney_economy 或 carney_policy。\n"
         "确保 sentiment_scores 三个浮点数在 0 到 1 之间且之和为 1.0。\n\n"
         f"标题：{title}\n"
         f"正文：\n{snippet}"
@@ -211,8 +213,18 @@ def _normalize_llm_result(
     seed_topics: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     valid_topics = set(TOPIC_DEFINITIONS.keys())
+    carney_topics = {"carney_economy", "carney_policy"}
+    is_carney = (
+        bool(seed_topics and any(t in carney_topics for t in seed_topics))
+        or ("carney" in f"{fallback_title} {fallback_text}".lower())
+        or ("卡尼" in f"{fallback_title} {fallback_text}")
+    )
     raw_topics = parsed.get("topics") or []
     topics = [t for t in raw_topics if t in valid_topics]
+    if is_carney:
+        topics = [t for t in topics if t in carney_topics]
+    else:
+        topics = [t for t in topics if t not in carney_topics]
     if not topics:
         topics = classify_topics(fallback_title, fallback_text, seed_topics)
 

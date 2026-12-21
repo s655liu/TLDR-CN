@@ -37,9 +37,9 @@ def main() -> None:
 
     if not args.no_fetch:
         fetch_topic = args.topic if args.single else "all"
-        fetch_max = max(args.limit, 15) if args.single else max(args.per_edition * 8, 45)
+        fetch_max = max(args.limit, 15) if args.single else max(args.per_edition * 14, 70)
         limit_per_feed = 5 if args.single else 7
-        print(f"[TL-DR CN] 正在抓取中国科技新闻 (topic={fetch_topic}, max_total={fetch_max})...")
+        print(f"[TL-DR CN] 正在抓取新闻 (topic={fetch_topic}, max_total={fetch_max})...")
         fetch_res = run_fetch_pipeline(
             db=db,
             topic=fetch_topic,
@@ -80,7 +80,7 @@ def main() -> None:
         print(f"[TL-DR CN] 单封邮件发送成功 -> {res['to']} | {res['subject']}")
         return
 
-    # Default: send 5 themed daily editions
+    # Default: send all 7 themed daily editions (5 CN Tech + 2 Mark Carney)
     batch = send_daily_editions(
         db=db,
         signer=signer,
@@ -88,25 +88,26 @@ def main() -> None:
         per_edition=args.per_edition,
         dry_run=args.dry_run,
     )
+    total_ed = batch["total_editions"]
     if args.dry_run:
         print(
-            f"\n[TL-DR CN] 预演完成：共生成 {batch['total_editions']} 封主题简报，"
+            f"\n[TL-DR CN] 预演完成：共生成 {total_ed} 封主题简报，"
             f"总计 {batch['total_articles']} 篇不重复文章（目标邮箱：{batch['to']}）\n"
         )
         for item in batch["results"]:
             if item.get("skipped"):
-                print(f"  - [{item['edition_index']}/5] {item['name_zh']}: 无文章，跳过")
+                print(f"  - [{item['edition_index']}/{total_ed}] {item['name_zh']}: 无文章，跳过")
             else:
-                print(f"=== 邮件 {item['edition_index']}/5: {item['subject']} ===")
+                print(f"=== 邮件 {item['edition_index']}/{total_ed}: {item['subject']} ===")
                 print(item["plain_text"])
     else:
         print(
-            f"[TL-DR CN] 每日 5 封简报发送完成：已发送 {batch['editions_sent']}/{batch['total_editions']} 封"
+            f"[TL-DR CN] 每日 {total_ed} 封简报发送完成：已发送 {batch['editions_sent']}/{total_ed} 封"
             f"（共 {batch['total_articles']} 篇）-> {batch['to']}"
         )
         for item in batch["results"]:
             status = "已发送" if item.get("sent") else "已跳过"
-            print(f"  - [{item['edition_index']}/5] {item['name_zh']} ({item['count']}篇): {status}")
+            print(f"  - [{item['edition_index']}/{total_ed}] {item['name_zh']} ({item['count']}篇): {status}")
 
 
 if __name__ == "__main__":

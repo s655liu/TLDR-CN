@@ -378,7 +378,7 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
 
     @app.route("/api/email/send-daily", methods=["POST"])
     def send_daily_batch():
-        """Fetch fresh Chinese tech news and send all 5 themed TL-DR CN daily editions."""
+        """Fetch fresh news and send all 7 themed TL-DR CN daily editions (5 CN Tech + 2 Mark Carney)."""
         body = request.get_json(silent=True) or {}
         to_email = (body.get("to_email") or Config.EMAIL_TO).strip()
         per_edition = min(max(int(body.get("per_edition", 5)), 1), 10)
@@ -390,7 +390,7 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
                 db=db,
                 topic="all",
                 limit_per_feed=7,
-                max_total=max(per_edition * 8, 45),
+                max_total=max(per_edition * 14, 70),
             )
 
         try:

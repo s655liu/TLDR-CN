@@ -1,9 +1,9 @@
-name: TL-DR CN Daily 5-Email Digest (Before 9 AM PDT)
+name: TL-DR CN Daily 7-Email Digest (Before 9 AM PDT)
 
 on:
   schedule:
     # 15:15 UTC = 8:15 AM PDT (UTC-7)
-    # Off-peak minute avoids GitHub cron congestion and delivers all 5 emails before 9:00 AM PDT.
+    # Off-peak minute avoids GitHub cron congestion and delivers all 7 emails (5 CN Tech + 2 Mark Carney) before 9:00 AM PDT.
     - cron: "15 15 * * *"
   workflow_dispatch:
     inputs:
@@ -34,7 +34,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Fetch Chinese tech news and send 5 themed TL-DR CN emails
+      - name: Fetch news and send 7 themed TL-DR CN emails (5 CN Tech + 2 Mark Carney)
         env:
           SMTP_HOST: ${{ secrets.SMTP_HOST || 'smtp.gmail.com' }}
           SMTP_PORT: ${{ secrets.SMTP_PORT || '587' }}

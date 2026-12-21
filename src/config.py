@@ -122,12 +122,34 @@ CHINESE_TECH_FEEDS = [
         "focus": ["chips"],
         "description": "Targeted Simplified Chinese chips, GPU & semiconductor news",
     },
+    {
+        "id": "gnews_ca_carney_econ",
+        "name": "Google News CA · Carney Economy",
+        "url": "https://news.google.com/rss/search?q=%22Mark+Carney%22+(economy+OR+budget+OR+tariff+OR+tariffs+OR+trade+OR+tax+OR+housing+OR+plan+OR+investment)&hl=en-CA&gl=CA&ceid=CA:en",
+        "focus": ["carney_economy"],
+        "description": "Mark Carney economic plans, budget, tariffs, trade & fiscal policy",
+    },
+    {
+        "id": "gnews_ca_carney_policy",
+        "name": "Google News CA · Carney Policy",
+        "url": "https://news.google.com/rss/search?q=%22Mark+Carney%22+(policy+OR+policies+OR+plan+OR+bill+OR+climate+OR+defense+OR+foreign+OR+immigration+OR+government+OR+announced)&hl=en-CA&gl=CA&ceid=CA:en",
+        "focus": ["carney_policy"],
+        "description": "Mark Carney government policies, legislation, climate, defense & foreign affairs",
+    },
+    {
+        "id": "gnews_zh_carney",
+        "name": "Google News 中文 · 马克·卡尼",
+        "url": "https://news.google.com/rss/search?q=%E9%A9%AC%E5%85%8B%E5%8D%A1%E5%B0%BC+OR+(%E5%8D%A1%E5%B0%BC+%E5%8A%A0%E6%8B%BF%E5%A4%A7+%E6%94%BF%E7%AD%96)&hl=zh-CN&gl=CN&ceid=CN:zh-Hans",
+        "focus": ["carney_policy", "carney_economy"],
+        "description": "Chinese-language coverage of Mark Carney's policies and plans",
+    },
 ]
 
-# 5 daily themed TL-DR CN email editions (delivered before 9:00 AM PST)
+# 7 daily themed TL-DR CN email editions (5 CN Tech + 2 Mark Carney, delivered before 9:00 AM PDT)
 DAILY_EDITIONS = [
     {
         "topic": "ai",
+        "group": "tech",
         "name_zh": "人工智能",
         "subtitle": "大模型 · 智能体 · 开源 AI · 具身智能",
         "accent": "#4f46e5",
@@ -135,6 +157,7 @@ DAILY_EDITIONS = [
     },
     {
         "topic": "cybersecurity",
+        "group": "tech",
         "name_zh": "网络安全与密码学",
         "subtitle": "RSA · 后量子加密 · 漏洞攻防 · 数据安全",
         "accent": "#0d9488",
@@ -142,6 +165,7 @@ DAILY_EDITIONS = [
     },
     {
         "topic": "crypto",
+        "group": "tech",
         "name_zh": "比特币与区块链",
         "subtitle": "比特币 · 零知识证明 · Web3 · 链上技术",
         "accent": "#d97706",
@@ -149,6 +173,7 @@ DAILY_EDITIONS = [
     },
     {
         "topic": "chips",
+        "group": "tech",
         "name_zh": "芯片与半导体",
         "subtitle": "GPU · 光刻机 · 国产算力 · 晶圆制造",
         "accent": "#7c3aed",
@@ -156,10 +181,27 @@ DAILY_EDITIONS = [
     },
     {
         "topic": "tech",
+        "group": "tech",
         "name_zh": "中国科技综合",
         "subtitle": "互联网大厂 · 云计算 · 开源生态 · 前沿硬件",
         "accent": "#0284c7",
         "gradient": "linear-gradient(135deg,#0f172a,#0369a1)",
+    },
+    {
+        "topic": "carney_economy",
+        "group": "carney",
+        "name_zh": "马克·卡尼 · 经济与财政",
+        "subtitle": "Mark Carney 预算 · 关税贸易 · 税务 · 住房与产业投资",
+        "accent": "#dc2626",
+        "gradient": "linear-gradient(135deg,#450a0a,#991b1b)",
+    },
+    {
+        "topic": "carney_policy",
+        "group": "carney",
+        "name_zh": "马克·卡尼 · 新政与外交",
+        "subtitle": "Mark Carney 政府议程 · 法案 · 能源气候 · 国防与对外政策",
+        "accent": "#be123c",
+        "gradient": "linear-gradient(135deg,#3b0764,#9f1239)",
     },
 ]
 
@@ -217,6 +259,26 @@ TOPIC_DEFINITIONS = {
             "open source", "linux", "kernel", "quantum", "5g", "6g", "satellite",
             "腾讯", "阿里", "字节跳动", "百度", "小米", "鸿蒙", "云计算", "开源",
             "科技", "互联网", "量子计算", "卫星", "低空经济", "新能源汽车", "操作系统",
+        ],
+    },
+    "carney_economy": {
+        "label_en": "Mark Carney · Economy",
+        "label_zh": "卡尼·经济财政",
+        "keywords": [
+            "mark carney", "carney", "budget", "tariff", "tariffs", "trade", "tax",
+            "housing", "inflation", "fiscal", "gdp", "investment", "economy", "economic",
+            "infrastructure", "bank of canada", "deficit", "spending", "pipeline",
+            "马克·卡尼", "马克卡尼", "卡尼", "关税", "预算", "财政", "贸易", "通胀", "住房", "经济计划",
+        ],
+    },
+    "carney_policy": {
+        "label_en": "Mark Carney · Policy",
+        "label_zh": "卡尼·新政外交",
+        "keywords": [
+            "mark carney", "carney", "policy", "policies", "plan", "bill", "parliament",
+            "cabinet", "climate", "carbon", "energy", "defense", "defence", "nato", "arctic",
+            "foreign", "immigration", "healthcare", "ottawa", "liberal", "prime minister",
+            "马克·卡尼", "马克卡尼", "卡尼", "新政", "法案", "气候", "能源", "国防", "外交", "移民", "加拿大总理",
         ],
     },
 }

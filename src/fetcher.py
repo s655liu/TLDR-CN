@@ -45,13 +45,46 @@ def _parse_published(entry: Any) -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+CARNEY_TOPICS = {"carney_economy", "carney_policy"}
+
+
+def _is_carney_article(title_lower: str, haystack_lower: str, feed_focus: Optional[List[str]] = None) -> bool:
+    if feed_focus and any(t in CARNEY_TOPICS for t in feed_focus):
+        return True
+    return _keyword_matches("carney", haystack_lower) or ("卡尼" in haystack_lower)
+
+
 def classify_topics(title: str, content: str, feed_focus: Optional[List[str]] = None) -> List[str]:
-    """Classify a Chinese/English tech article into one or more topic buckets."""
+    """Classify a Chinese/English tech or Mark Carney article into topic buckets."""
     title_lower = title.lower()
     haystack = f"{title}\n{content}".lower()
+    is_carney = _is_carney_article(title_lower, haystack, feed_focus)
     scores: Dict[str, int] = {}
 
+    if is_carney:
+        # Score strictly between the two Mark Carney editions (excluding generic name tokens)
+        generic_name_kws = {"mark carney", "carney", "马克·卡尼", "马克卡尼", "卡尼"}
+        for topic_key in ("carney_economy", "carney_policy"):
+            hits = 0
+            for kw in TOPIC_DEFINITIONS[topic_key]["keywords"]:
+                if kw.lower() in generic_name_kws:
+                    continue
+                if _keyword_matches(kw, haystack):
+                    hits += 2 if _keyword_matches(kw, title_lower) else 1
+            if hits > 0:
+                scores[topic_key] = hits
+        if scores:
+            ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+            return [k for k, _ in ranked]
+        if feed_focus:
+            carney_focus = [t for t in feed_focus if t in CARNEY_TOPICS]
+            if carney_focus:
+                return carney_focus
+        return ["carney_policy"]
+
     for topic_key, meta in TOPIC_DEFINITIONS.items():
+        if topic_key in CARNEY_TOPICS:
+            continue
         hits = 0
         for kw in meta["keywords"]:
             if _keyword_matches(kw, haystack):
@@ -156,13 +189,14 @@ def fetch_chinese_tech_news(
         feeds = [build_custom_search_feed(custom_keyword)]
 
     items: List[Dict[str, Any]] = []
+    per_source_buckets: List[List[Dict[str, Any]]] = []
     seen_urls = set()
     seen_titles = set()
     sources_report = []
     sources_ok = 0
     sources_failed = 0
 
-    with ThreadPoolExecutor(max_workers=min(6, max(1, len(feeds)))) as pool:
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(feeds)))) as pool:
         futures = {pool.submit(_fetch_single_feed, f, limit_per_feed): f for f in feeds}
         for fut in as_completed(futures):
             res = fut.result()
@@ -180,6 +214,7 @@ def fetch_chinese_tech_news(
             else:
                 sources_failed += 1
 
+            bucket: List[Dict[str, Any]] = []
             for item in res["items"]:
                 if topic and topic != "all" and not custom_keyword:
                     if topic not in item["topics"]:
@@ -189,11 +224,26 @@ def fetch_chinese_tech_news(
                     continue
                 seen_urls.add(item["url"])
                 seen_titles.add(norm_title)
-                items.append(item)
+                bucket.append(item)
+            if bucket:
+                bucket.sort(key=lambda x: x.get("published_at", ""), reverse=True)
+                per_source_buckets.append(bucket)
 
-    # Sort newest first and cap total
+    # Round-robin across sources so no single high-frequency feed crowds out other topics/editions
+    idx = 0
+    while len(items) < max_total:
+        added_this_round = False
+        for bucket in per_source_buckets:
+            if idx < len(bucket):
+                items.append(bucket[idx])
+                added_this_round = True
+                if len(items) >= max_total:
+                    break
+        if not added_this_round:
+            break
+        idx += 1
+
     items.sort(key=lambda x: x.get("published_at", ""), reverse=True)
-    items = items[:max_total]
 
     return {
         "items": items,
