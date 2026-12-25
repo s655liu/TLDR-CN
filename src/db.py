@@ -126,6 +126,12 @@ class NewsDB:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_subscribers_active ON subscribers(active);
+
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             # Safe migration for existing databases created before sent_at existed
@@ -371,6 +377,27 @@ class NewsDB:
         with self.connect() as conn:
             cur = conn.execute("DELETE FROM articles WHERE id = ?", (article_id,))
             return cur.rowcount > 0
+
+    def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        now = _utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, value, now),
+            )
+
+    def delete_setting(self, key: str) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM app_settings WHERE key = ?", (key,))
 
     def record_fetch_run(
         self,

@@ -59,6 +59,37 @@ _FAILED_MODELS: Dict[Tuple[str, str], float] = {}
 _AUTH_FAILED_ENDPOINTS: Dict[str, float] = {}
 _CIRCUIT_TTL_SECONDS = 300.0
 
+# Runtime provider/model override (persisted via SQLite app_settings when changed in GUI)
+_RUNTIME_AI_LOCK = threading.Lock()
+_RUNTIME_AI_OVERRIDE: Dict[str, Optional[str]] = {"provider": None, "model": None}
+
+_VALID_AI_PROVIDERS = ("auto", "gemini", "openai", "ollama", "offline")
+_SAFE_GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9._:-]{1,120}$")
+_SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/,\- ]{1,200}$")
+
+_MODEL_PRESETS: Dict[str, List[str]] = {
+    "gemini": [
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-pro",
+        "gemini-2.0-flash",
+    ],
+    "openai": [
+        "gpt-4o-mini",
+        "gpt-4o",
+        "deepseek-chat",
+        "qwen-plus",
+        "qwen-turbo",
+    ],
+    "ollama": [
+        "qwen2.5:7b",
+        "qwen2.5:14b",
+        "deepseek-r1:8b",
+        "llama3.2:latest",
+    ],
+    "offline": ["extractive-zh-en-v1"],
+}
+
 
 def reset_llm_circuit_breaker() -> None:
     """Clear cached LLM model/auth failure state (useful for tests)."""
@@ -67,35 +98,168 @@ def reset_llm_circuit_breaker() -> None:
         _AUTH_FAILED_ENDPOINTS.clear()
 
 
-def _parse_openai_models() -> List[str]:
-    return [m.strip() for m in (Config.OPENAI_MODEL or "").split(",") if m.strip()]
+def _parse_openai_models(raw: Optional[str] = None) -> List[str]:
+    source = Config.OPENAI_MODEL if raw is None else raw
+    return [m.strip() for m in (source or "").split(",") if m.strip()]
+
+
+def _get_runtime_override() -> Tuple[Optional[str], Optional[str]]:
+    with _RUNTIME_AI_LOCK:
+        return _RUNTIME_AI_OVERRIDE["provider"], _RUNTIME_AI_OVERRIDE["model"]
+
+
+def _resolve_effective_provider(pref: str) -> str:
+    if pref == "offline":
+        return "offline"
+    if pref == "gemini" or (pref == "auto" and Config.GEMINI_API_KEY):
+        if Config.GEMINI_API_KEY:
+            return "gemini"
+    if pref == "openai" or (pref == "auto" and Config.OPENAI_API_KEY):
+        if Config.OPENAI_API_KEY:
+            return "openai"
+    if pref == "ollama" or (pref == "auto" and Config.OLLAMA_BASE_URL):
+        if Config.OLLAMA_BASE_URL:
+            return "ollama"
+    return "offline"
+
+
+def clear_runtime_ai_override() -> Dict[str, Any]:
+    """Reset runtime AI provider/model back to .env defaults."""
+    with _RUNTIME_AI_LOCK:
+        _RUNTIME_AI_OVERRIDE["provider"] = None
+        _RUNTIME_AI_OVERRIDE["model"] = None
+    reset_llm_circuit_breaker()
+    return get_active_provider()
+
+
+def set_runtime_ai_override(
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Validate and apply a runtime AI provider/model override."""
+    cleaned_provider: Optional[str] = None
+    if provider is not None and str(provider).strip():
+        cleaned_provider = str(provider).strip().lower()
+        if cleaned_provider not in _VALID_AI_PROVIDERS:
+            raise ValueError(f"无效的 AI 提供商：{cleaned_provider}")
+        if cleaned_provider == "gemini" and not Config.GEMINI_API_KEY:
+            raise ValueError("尚未在 .env 中配置 GEMINI_API_KEY，无法切换到 Gemini。")
+        if cleaned_provider == "openai" and not Config.OPENAI_API_KEY:
+            raise ValueError("尚未在 .env 中配置 OPENAI_API_KEY，无法切换到 OpenAI 兼容接口。")
+        if cleaned_provider == "ollama" and not Config.OLLAMA_BASE_URL:
+            raise ValueError("尚未在 .env 中配置 OLLAMA_BASE_URL，无法切换到本地 Ollama。")
+
+    effective_pref = cleaned_provider or Config.AI_PROVIDER
+    resolved_provider = _resolve_effective_provider(effective_pref)
+
+    cleaned_model: Optional[str] = None
+    if model is not None and str(model).strip():
+        raw_model = str(model).strip()
+        if any(ch in raw_model for ch in ("\r", "\n", "\x00")):
+            raise ValueError("模型名称包含非法控制字符。")
+        if resolved_provider == "gemini":
+            if not _SAFE_GEMINI_MODEL_RE.match(raw_model):
+                raise ValueError("Gemini 模型名称格式无效（仅允许字母、数字及 . _ : -）。")
+        elif resolved_provider != "offline":
+            if not _SAFE_MODEL_RE.match(raw_model):
+                raise ValueError("模型名称包含不支持的字符或长度超限。")
+        if resolved_provider != "offline":
+            cleaned_model = raw_model
+
+    with _RUNTIME_AI_LOCK:
+        _RUNTIME_AI_OVERRIDE["provider"] = cleaned_provider
+        _RUNTIME_AI_OVERRIDE["model"] = cleaned_model
+    reset_llm_circuit_breaker()
+    return get_active_provider()
 
 
 def get_active_provider() -> Dict[str, Any]:
-    """Resolve active AI provider & model from configuration."""
-    pref = Config.AI_PROVIDER
+    """Resolve active AI provider & model from runtime override or .env configuration."""
+    ov_provider, ov_model = _get_runtime_override()
+    pref = ov_provider or Config.AI_PROVIDER
+    resolved = _resolve_effective_provider(pref)
 
-    if pref == "offline":
-        return {"provider": "offline", "model": "extractive-zh-en-v1"}
+    if resolved == "gemini":
+        return {"provider": "gemini", "model": ov_model or Config.GEMINI_MODEL}
 
-    if pref == "gemini" or (pref == "auto" and Config.GEMINI_API_KEY):
-        if Config.GEMINI_API_KEY:
-            return {"provider": "gemini", "model": Config.GEMINI_MODEL}
+    if resolved == "openai":
+        models = _parse_openai_models(ov_model) if ov_model else _parse_openai_models()
+        primary = models[0] if models else "gpt-4o-mini"
+        info: Dict[str, Any] = {"provider": "openai", "model": primary}
+        if len(models) > 1:
+            info["fallback_models"] = models[1:]
+        return info
 
-    if pref == "openai" or (pref == "auto" and Config.OPENAI_API_KEY):
-        if Config.OPENAI_API_KEY:
-            models = _parse_openai_models()
-            primary = models[0] if models else "gpt-4o-mini"
-            info: Dict[str, Any] = {"provider": "openai", "model": primary}
-            if len(models) > 1:
-                info["fallback_models"] = models[1:]
-            return info
-
-    if pref == "ollama" or (pref == "auto" and Config.OLLAMA_BASE_URL):
-        if Config.OLLAMA_BASE_URL:
-            return {"provider": "ollama", "model": Config.OLLAMA_MODEL}
+    if resolved == "ollama":
+        return {"provider": "ollama", "model": ov_model or Config.OLLAMA_MODEL}
 
     return {"provider": "offline", "model": "extractive-zh-en-v1"}
+
+
+def _dedupe_preserve(items: List[str]) -> List[str]:
+    seen = set()
+    out = []
+    for item in items:
+        s = (item or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def get_ai_config_details() -> Dict[str, Any]:
+    """Return active AI provider, configured provider availability, and model presets for the GUI."""
+    ov_provider, ov_model = _get_runtime_override()
+    openai_env_models = _parse_openai_models()
+
+    providers = [
+        {
+            "id": "auto",
+            "label": "自动选择 (Auto)",
+            "configured": True,
+            "default_model": "",
+            "presets": [],
+        },
+        {
+            "id": "gemini",
+            "label": "Google Gemini",
+            "configured": bool(Config.GEMINI_API_KEY),
+            "default_model": Config.GEMINI_MODEL,
+            "presets": _dedupe_preserve([Config.GEMINI_MODEL, *_MODEL_PRESETS["gemini"]]),
+        },
+        {
+            "id": "openai",
+            "label": "OpenAI / 兼容接口 (DeepSeek / Qwen)",
+            "configured": bool(Config.OPENAI_API_KEY),
+            "default_model": Config.OPENAI_MODEL,
+            "presets": _dedupe_preserve([*openai_env_models, *_MODEL_PRESETS["openai"]]),
+        },
+        {
+            "id": "ollama",
+            "label": "本地 Ollama",
+            "configured": bool(Config.OLLAMA_BASE_URL),
+            "default_model": Config.OLLAMA_MODEL,
+            "presets": _dedupe_preserve([Config.OLLAMA_MODEL, *_MODEL_PRESETS["ollama"]]),
+        },
+        {
+            "id": "offline",
+            "label": "离线中文摘要引擎（免 Key）",
+            "configured": True,
+            "default_model": "extractive-zh-en-v1",
+            "presets": list(_MODEL_PRESETS["offline"]),
+        },
+    ]
+
+    return {
+        "active": get_active_provider(),
+        "override": {
+            "provider": ov_provider,
+            "model": ov_model,
+            "is_overridden": bool(ov_provider or ov_model),
+        },
+        "env_default_provider": Config.AI_PROVIDER,
+        "providers": providers,
+    }
 
 
 def _split_sentences(text: str) -> List[str]:
@@ -308,10 +472,11 @@ def _sanitize_error_message(exc: Exception) -> str:
     return msg
 
 
-def _call_gemini(prompt: str) -> Dict[str, Any]:
+def _call_gemini(prompt: str, model: Optional[str] = None) -> Dict[str, Any]:
+    target_model = model or Config.GEMINI_MODEL
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{Config.GEMINI_MODEL}:generateContent"
+        f"{target_model}:generateContent"
     )
     headers = {
         "Content-Type": "application/json",
@@ -391,14 +556,16 @@ def analyze_article(
         return analyze_offline(title, text, seed_topics)
 
     prompt = _build_llm_prompt(title, text)
+    _, ov_model = _get_runtime_override()
     try:
         if provider == "gemini":
-            parsed = _call_gemini(prompt)
+            gemini_model = active["model"]
+            parsed = _call_gemini(prompt, model=gemini_model)
             return _normalize_llm_result(
-                parsed, f"gemini:{Config.GEMINI_MODEL}", title, text, seed_topics
+                parsed, f"gemini:{gemini_model}", title, text, seed_topics
             )
         if provider == "openai":
-            models = _parse_openai_models()
+            models = _parse_openai_models(ov_model) if ov_model else _parse_openai_models()
             if not models:
                 raise RuntimeError("No OPENAI_MODEL configured.")
             base_url = Config.OPENAI_BASE_URL
@@ -418,11 +585,12 @@ def analyze_article(
                     continue
             raise last_exc or RuntimeError("All configured OpenAI models are temporarily skipped by circuit breaker.")
         if provider == "ollama":
+            ollama_model = active["model"]
             parsed = _call_openai_compat(
-                Config.OLLAMA_BASE_URL, "ollama", Config.OLLAMA_MODEL, prompt
+                Config.OLLAMA_BASE_URL, "ollama", ollama_model, prompt
             )
             return _normalize_llm_result(
-                parsed, f"ollama:{Config.OLLAMA_MODEL}", title, text, seed_topics
+                parsed, f"ollama:{ollama_model}", title, text, seed_topics
             )
     except Exception as exc:
         # Graceful degradation to offline NLP so fetching never crashes

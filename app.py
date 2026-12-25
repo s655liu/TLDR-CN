@@ -11,7 +11,13 @@ from src.config import CHINESE_TECH_FEEDS, Config, DAILY_EDITIONS, TOPIC_DEFINIT
 from src.crypto_utils import DigestSigner, sha256_fingerprint
 from src.db import NewsDB
 from src.emailer import build_digest_email, get_email_status, send_daily_editions, send_digest_email
-from src.nlp import analyze_article, get_active_provider
+from src.nlp import (
+    analyze_article,
+    clear_runtime_ai_override,
+    get_active_provider,
+    get_ai_config_details,
+    set_runtime_ai_override,
+)
 from src.pipeline import run_fetch_pipeline
 from src.scraper import is_valid_url, scrape_url
 from src.subscribers import SubscriberStore
@@ -58,6 +64,16 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
     db = NewsDB(db_path=db_path)
     signer = DigestSigner(keys_dir=keys_dir)
     subscriber_store = SubscriberStore(db=db)
+
+    # Restore saved AI provider/model override from SQLite (isolated per app instance)
+    clear_runtime_ai_override()
+    saved_ai_provider = db.get_setting("ai_provider")
+    saved_ai_model = db.get_setting("ai_model")
+    if saved_ai_provider or saved_ai_model:
+        try:
+            set_runtime_ai_override(provider=saved_ai_provider, model=saved_ai_model)
+        except ValueError:
+            clear_runtime_ai_override()
 
     @app.before_request
     def _csrf_and_content_type_guard():
@@ -124,6 +140,8 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
                 "up": True,
                 "app_name": Config.APP_NAME,
                 "ai": get_active_provider(),
+                "ai_config": get_ai_config_details(),
+                "max_articles": Config.MAX_ARTICLES,
                 "email": get_email_status(),
                 "subscribers": subscriber_store.status(),
                 "editions": DAILY_EDITIONS,
@@ -156,7 +174,11 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
             return jsonify({"success": False, "error": f"无效的情绪筛选：{sentiment}"}), 400
 
         limit, err = _parse_int_param(
-            request.args.get("limit", "40"), default=40, min_val=1, max_val=100, name="limit"
+            request.args.get("limit", str(Config.MAX_ARTICLES)),
+            default=Config.MAX_ARTICLES,
+            min_val=1,
+            max_val=Config.MAX_ARTICLES,
+            name="limit",
         )
         if err:
             return err
@@ -179,10 +201,51 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
             {
                 "articles": articles,
                 "count": len(articles),
+                "max_articles": Config.MAX_ARTICLES,
                 "stats": db.get_stats(),
                 "ai": get_active_provider(),
             }
         )
+
+    @app.route("/api/ai/config", methods=["GET"])
+    def get_ai_config():
+        return jsonify({"success": True, **get_ai_config_details()})
+
+    @app.route("/api/ai/config", methods=["POST"])
+    def update_ai_config():
+        body, err = _get_json_body()
+        if err:
+            return err
+        if body.get("reset"):
+            db.delete_setting("ai_provider")
+            db.delete_setting("ai_model")
+            clear_runtime_ai_override()
+            return jsonify({"success": True, **get_ai_config_details()})
+
+        provider = body.get("provider")
+        model = body.get("model")
+        if provider is not None and not isinstance(provider, str):
+            return jsonify({"success": False, "error": "provider 参数必须为字符串。"}), 400
+        if model is not None and not isinstance(model, str):
+            return jsonify({"success": False, "error": "model 参数必须为字符串。"}), 400
+
+        try:
+            set_runtime_ai_override(provider=provider, model=model)
+        except ValueError as exc:
+            return jsonify({"success": False, "error": str(exc)}), 400
+
+        cleaned_provider = (provider or "").strip().lower()
+        cleaned_model = (model or "").strip()
+        if cleaned_provider:
+            db.set_setting("ai_provider", cleaned_provider)
+        else:
+            db.delete_setting("ai_provider")
+        if cleaned_model and cleaned_provider != "offline":
+            db.set_setting("ai_model", cleaned_model)
+        else:
+            db.delete_setting("ai_model")
+
+        return jsonify({"success": True, **get_ai_config_details()})
 
     @app.route("/api/fetch", methods=["POST"])
     def fetch_news():
@@ -411,12 +474,9 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
             bookmarked_only=bookmarked_only,
             limit=limit,
         )
-        signed = signer.sign_digest(articles, topic=topic)
         rendered = build_digest_email(
             articles=articles,
             topic=topic,
-            key_fingerprint=signed["key_fingerprint"],
-            payload_sha256=signed["payload_sha256"],
         )
         return jsonify(
             {
@@ -455,7 +515,6 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
         if not articles:
             return jsonify({"success": False, "error": "当前没有可发送的新闻，请先点击抓取新闻。"}), 400
 
-        signed = signer.sign_digest(articles, topic=topic)
         active_subs = None
         if not to_email:
             try:
@@ -469,8 +528,6 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
                 to_email=to_email or None,
                 subscribers=active_subs,
                 topic=topic,
-                key_fingerprint=signed["key_fingerprint"],
-                payload_sha256=signed["payload_sha256"],
             )
             db.mark_articles_sent([a["id"] for a in articles if a.get("id") is not None])
             return jsonify({"success": True, **result})
@@ -512,7 +569,6 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
         try:
             batch = send_daily_editions(
                 db=db,
-                signer=signer,
                 to_email=to_email or None,
                 subscribers=active_subs,
                 per_edition=per_edition,
@@ -625,12 +681,12 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{html.escape(title)} · TL-DR CN</title>
   <style>
-    body {{ margin:0; font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif; background:#0b0f17; color:#e6edf7; display:grid; place-items:center; min-height:100vh; padding:16px; }}
-    .card {{ width:min(440px,100%); background:#121826; border:1px solid #253149; border-radius:12px; padding:24px; }}
-    h1 {{ margin:0 0 12px; font-size:20px; }}
-    p {{ margin:0 0 16px; color:#93a4be; font-size:14px; line-height:1.6; }}
-    button {{ background:#ef4444; color:#fff; border:none; border-radius:8px; padding:10px 16px; font-size:14px; font-weight:600; cursor:pointer; }}
-    a {{ color:#38bdf8; text-decoration:none; font-size:14px; }}
+    body {{ margin:0; font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif; background:#f6f7f9; color:#0f172a; display:grid; place-items:center; min-height:100vh; padding:16px; }}
+    .card {{ width:min(440px,100%); background:#ffffff; border:1px solid #dfe5ee; border-radius:10px; padding:24px; box-shadow:0 4px 14px rgba(15,23,42,0.06); }}
+    h1 {{ margin:0 0 12px; font-size:20px; color:#0f172a; }}
+    p {{ margin:0 0 16px; color:#526075; font-size:14px; line-height:1.6; }}
+    button {{ background:#dc2626; color:#ffffff; border:none; border-radius:8px; padding:10px 16px; font-size:14px; font-weight:600; cursor:pointer; }}
+    a {{ color:#0369a1; text-decoration:none; font-size:14px; }}
   </style>
 </head>
 <body>

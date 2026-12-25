@@ -2,13 +2,13 @@
   const state = {
     topic: "all",
     bookmarkedOnly: false,
-    sentiment: "all",
     source: "all",
     q: "",
     articles: [],
     subscribers: [],
     subscribersStatus: null,
-    lastDigest: null,
+    aiConfig: null,
+    maxArticles: 60,
     emailStatus: null,
   };
 
@@ -24,12 +24,6 @@
     carney_policy: "卡尼·新政外交",
   };
 
-  const SENTIMENT_LABELS = {
-    positive: "积极",
-    neutral: "中性",
-    negative: "警示",
-  };
-
   const els = {
     providerPill: document.getElementById("providerPill"),
     providerLabel: document.getElementById("providerLabel"),
@@ -39,13 +33,11 @@
     analyzeBtn: document.getElementById("analyzeBtn"),
     analyzeFeedback: document.getElementById("analyzeFeedback"),
     statTotal: document.getElementById("statTotal"),
-    statSentiment: document.getElementById("statSentiment"),
+    statBookmarked: document.getElementById("statBookmarked"),
     statEmail: document.getElementById("statEmail"),
     statSubscribersCard: document.getElementById("statSubscribersCard"),
-    statKeyFp: document.getElementById("statKeyFp"),
     topicTabs: document.getElementById("topicTabs"),
     searchInput: document.getElementById("searchInput"),
-    sentimentFilter: document.getElementById("sentimentFilter"),
     sourceFilter: document.getElementById("sourceFilter"),
     keywordFetchInput: document.getElementById("keywordFetchInput"),
     keywordFetchBtn: document.getElementById("keywordFetchBtn"),
@@ -80,16 +72,18 @@
     subscribersFeedback: document.getElementById("subscribersFeedback"),
     subscribersCountLabel: document.getElementById("subscribersCountLabel"),
     subscribersList: document.getElementById("subscribersList"),
-    // RSA digest modal
-    digestModal: document.getElementById("digestModal"),
-    openDigestBtn: document.getElementById("openDigestBtn"),
-    closeDigestBtn: document.getElementById("closeDigestBtn"),
-    closeDigestBackdrop: document.getElementById("closeDigestBackdrop"),
-    generateDigestBtn: document.getElementById("generateDigestBtn"),
-    verifyDigestBtn: document.getElementById("verifyDigestBtn"),
-    copyDigestBtn: document.getElementById("copyDigestBtn"),
-    verifyResult: document.getElementById("verifyResult"),
-    digestOutput: document.getElementById("digestOutput"),
+    // AI model switcher modal
+    aiModal: document.getElementById("aiModal"),
+    closeAiBtn: document.getElementById("closeAiBtn"),
+    closeAiBackdrop: document.getElementById("closeAiBackdrop"),
+    aiConfigForm: document.getElementById("aiConfigForm"),
+    aiProviderSelect: document.getElementById("aiProviderSelect"),
+    aiModelFieldGroup: document.getElementById("aiModelFieldGroup"),
+    aiModelInput: document.getElementById("aiModelInput"),
+    aiPresetRow: document.getElementById("aiPresetRow"),
+    saveAiConfigBtn: document.getElementById("saveAiConfigBtn"),
+    resetAiConfigBtn: document.getElementById("resetAiConfigBtn"),
+    aiConfigFeedback: document.getElementById("aiConfigFeedback"),
   };
 
   async function apiJson(url, options = {}) {
@@ -204,8 +198,9 @@
   function updateStats(stats) {
     if (!stats) return;
     els.statTotal.textContent = stats.total_articles ?? 0;
-    const s = stats.sentiments || {};
-    els.statSentiment.textContent = `${s.positive || 0} / ${s.neutral || 0} / ${s.negative || 0}`;
+    if (els.statBookmarked) {
+      els.statBookmarked.textContent = stats.bookmarked ?? 0;
+    }
   }
 
   function renderArticles() {
@@ -221,11 +216,6 @@
 
     els.articlesContainer.innerHTML = state.articles
       .map((a) => {
-        const scores = a.sentiment_scores || { positive: 0.33, neutral: 0.34, negative: 0.33 };
-        const pPct = Math.round((scores.positive || 0) * 100);
-        const nPct = Math.round((scores.neutral || 0) * 100);
-        const gPct = Math.max(0, 100 - pPct - nPct);
-
         const isWebLink = /^https?:\/\//i.test(a.url || "");
         const titleHtml = isWebLink
           ? `<a href="${escapeHtml(a.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(a.title_zh)}</a>`
@@ -245,8 +235,6 @@
           .map((t) => `<span class="topic-tag">${escapeHtml(TOPIC_LABELS[t] || t)}</span>`)
           .join("");
 
-        const sentZh = SENTIMENT_LABELS[a.sentiment] || "中性";
-
         return `
           <article class="article-card" data-id="${a.id}">
             <div class="card-meta">
@@ -263,21 +251,8 @@
 
             ${keyPointsHtml}
 
-            <div class="sentiment-row">
-              <div class="sentiment-header">
-                <span class="sent-pill ${escapeHtml(a.sentiment)}">${escapeHtml(sentZh)}</span>
-                <span>积极 ${pPct}% · 中性 ${nPct}% · 警示 ${gPct}%</span>
-              </div>
-              <div class="sentiment-bar" title="积极 / 中性 / 警示">
-                <div class="seg-pos" style="width:${pPct}%"></div>
-                <div class="seg-neu" style="width:${nPct}%"></div>
-                <div class="seg-neg" style="width:${gPct}%"></div>
-              </div>
-            </div>
-
             <div class="tags-row">
               ${tagsHtml}
-              <span class="hash-tag mono" title="SHA-256 内容指纹">SHA256:${escapeHtml((a.content_hash || "").slice(0, 10))}</span>
             </div>
 
             <div class="card-footer">
@@ -307,12 +282,11 @@
   async function loadHealth() {
     try {
       const data = await apiJson("/api/health");
+      if (data.max_articles) state.maxArticles = data.max_articles;
+      if (data.ai_config) state.aiConfig = data.ai_config;
       updateProviderBadge(data.ai);
       updateEmailStatusBox(data.email, data.subscribers);
       updateStats(data.stats);
-      if (data.rsa_key_fingerprint) {
-        els.statKeyFp.textContent = data.rsa_key_fingerprint;
-      }
     } catch (err) {
       showBanner(`状态检查失败：${err.message}`, "err");
     }
@@ -325,12 +299,12 @@
     articlesAbortCtrl = new AbortController();
 
     const params = new URLSearchParams();
+    params.set("limit", String(state.maxArticles || 60));
     if (state.bookmarkedOnly) {
       params.set("bookmarked", "true");
     } else if (state.topic && state.topic !== "all") {
       params.set("topic", state.topic);
     }
-    if (state.sentiment !== "all") params.set("sentiment", state.sentiment);
     if (state.source !== "all") params.set("source", state.source);
     if (state.q.trim()) params.set("q", state.q.trim());
 
@@ -402,12 +376,11 @@
           force: els.analyzeForce.checked,
         }),
       });
-      const sentZh = SENTIMENT_LABELS[data.article.sentiment] || "中性";
       showFeedback(
         els.analyzeFeedback,
         data.cached
           ? `已加载缓存摘要 (v${data.article.version})。勾选“强制重新生成新版本”可重新分析。`
-          : `已生成中文摘要 (v${data.article.version}) · 引擎：${data.article.ai_provider} · 情绪：${sentZh}。`,
+          : `已生成中文摘要 (v${data.article.version}) · 引擎：${data.article.ai_provider}。`,
         "ok"
       );
       els.analyzeInput.value = "";
@@ -440,11 +413,6 @@
       state.q = els.searchInput.value;
       loadArticles();
     }, 250);
-  });
-
-  els.sentimentFilter.addEventListener("change", () => {
-    state.sentiment = els.sentimentFilter.value;
-    loadArticles();
   });
 
   els.sourceFilter.addEventListener("change", () => {
@@ -879,68 +847,145 @@
     }
   });
 
-  // RSA Digest Modal
-  function closeDigestModal() {
-    els.digestModal.classList.add("hidden");
+  // AI Model Switcher Modal
+  function closeAiModal() {
+    els.aiModal.classList.add("hidden");
   }
 
-  els.openDigestBtn.addEventListener("click", () => {
-    els.digestModal.classList.remove("hidden");
-    els.verifyResult.classList.add("hidden");
-  });
-  els.closeDigestBtn.addEventListener("click", closeDigestModal);
-  els.closeDigestBackdrop.addEventListener("click", closeDigestModal);
+  function renderAiPresets(providerId) {
+    const cfg = state.aiConfig;
+    if (!cfg || !Array.isArray(cfg.providers)) return;
 
-  els.generateDigestBtn.addEventListener("click", async () => {
-    els.generateDigestBtn.disabled = true;
-    els.verifyResult.classList.add("hidden");
+    const effectiveId = providerId === "auto" ? cfg.active?.provider : providerId;
+    const providerMeta = cfg.providers.find((p) => p.id === providerId);
+    const presetSource = cfg.providers.find((p) => p.id === effectiveId) || providerMeta;
+    const isOffline = providerId === "offline" || (providerId === "auto" && effectiveId === "offline");
+
+    els.aiModelFieldGroup.classList.toggle("hidden", isOffline);
+    if (isOffline) {
+      els.aiPresetRow.classList.add("hidden");
+      els.aiPresetRow.innerHTML = "";
+      return;
+    }
+
+    const presets = (presetSource && presetSource.presets) || [];
+    if (!presets.length) {
+      els.aiPresetRow.classList.add("hidden");
+      els.aiPresetRow.innerHTML = "";
+      return;
+    }
+
+    els.aiPresetRow.classList.remove("hidden");
+    els.aiPresetRow.innerHTML =
+      '<span class="field-label-inline">常用模型：</span>' +
+      presets
+        .map(
+          (m) =>
+            `<button type="button" class="btn btn-ghost btn-sm ai-preset-chip" data-model="${escapeHtml(m)}">${escapeHtml(m)}</button>`
+        )
+        .join("");
+  }
+
+  function populateAiModal(cfg) {
+    state.aiConfig = cfg;
+    const providers = cfg.providers || [];
+    els.aiProviderSelect.innerHTML = providers
+      .map((p) => {
+        const suffix = p.configured ? "" : "（未配置 Key）";
+        const disabledAttr = p.configured ? "" : "disabled";
+        return `<option value="${escapeHtml(p.id)}" ${disabledAttr}>${escapeHtml(p.label + suffix)}</option>`;
+      })
+      .join("");
+
+    const selectedProvider = cfg.override?.provider || cfg.active?.provider || "auto";
+    els.aiProviderSelect.value = selectedProvider;
+    els.aiModelInput.value =
+      cfg.override?.model || (selectedProvider === "offline" ? "" : cfg.active?.model || "");
+    renderAiPresets(selectedProvider);
+  }
+
+  async function openAiModal() {
+    els.aiModal.classList.remove("hidden");
+    els.aiConfigFeedback.classList.add("hidden");
     try {
-      const data = await apiJson("/api/digest/sign", {
-        method: "POST",
-        body: JSON.stringify({
-          topic: state.topic,
-          bookmarked_only: state.bookmarkedOnly,
-          limit: 10,
-        }),
-      });
-      state.lastDigest = data;
-      els.digestOutput.textContent = JSON.stringify(data, null, 2);
-      els.verifyDigestBtn.disabled = false;
-      els.copyDigestBtn.disabled = false;
+      const cfg = await apiJson("/api/ai/config");
+      populateAiModal(cfg);
     } catch (err) {
-      showFeedback(els.verifyResult, err.message, "err");
+      showFeedback(els.aiConfigFeedback, `读取 AI 配置失败：${err.message}`, "err");
+    }
+  }
+
+  els.providerPill.addEventListener("click", openAiModal);
+  els.closeAiBtn.addEventListener("click", closeAiModal);
+  els.closeAiBackdrop.addEventListener("click", closeAiModal);
+
+  els.aiProviderSelect.addEventListener("change", () => {
+    const providerId = els.aiProviderSelect.value;
+    const meta = (state.aiConfig?.providers || []).find((p) => p.id === providerId);
+    if (providerId === "offline") {
+      els.aiModelInput.value = "";
+    } else if (meta && meta.default_model) {
+      els.aiModelInput.value = meta.default_model;
+    } else {
+      els.aiModelInput.value = "";
+    }
+    renderAiPresets(providerId);
+  });
+
+  els.aiPresetRow.addEventListener("click", (e) => {
+    const chip = e.target.closest("button[data-model]");
+    if (!chip) return;
+    els.aiModelInput.value = chip.dataset.model;
+    els.aiModelInput.focus();
+  });
+
+  els.aiConfigForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const provider = els.aiProviderSelect.value;
+    const model = els.aiModelInput.value.trim();
+
+    els.saveAiConfigBtn.disabled = true;
+    els.saveAiConfigBtn.textContent = "应用中...";
+    els.aiConfigFeedback.classList.add("hidden");
+    try {
+      const cfg = await apiJson("/api/ai/config", {
+        method: "POST",
+        body: JSON.stringify({ provider, model }),
+      });
+      populateAiModal(cfg);
+      updateProviderBadge(cfg.active);
+      showFeedback(
+        els.aiConfigFeedback,
+        `已切换为 ${cfg.active.provider} (${cfg.active.model})。`,
+        "ok"
+      );
+    } catch (err) {
+      showFeedback(els.aiConfigFeedback, err.message, "err");
     } finally {
-      els.generateDigestBtn.disabled = false;
+      els.saveAiConfigBtn.disabled = false;
+      els.saveAiConfigBtn.textContent = "应用模型";
     }
   });
 
-  els.verifyDigestBtn.addEventListener("click", async () => {
-    if (!state.lastDigest) return;
-    els.verifyDigestBtn.disabled = true;
+  els.resetAiConfigBtn.addEventListener("click", async () => {
+    els.resetAiConfigBtn.disabled = true;
+    els.aiConfigFeedback.classList.add("hidden");
     try {
-      const data = await apiJson("/api/digest/verify", {
+      const cfg = await apiJson("/api/ai/config", {
         method: "POST",
-        body: JSON.stringify({
-          digest: state.lastDigest.digest,
-          signature_b64: state.lastDigest.signature_b64,
-          public_key_pem: state.lastDigest.public_key_pem,
-        }),
+        body: JSON.stringify({ reset: true }),
       });
-      showFeedback(els.verifyResult, data.message, data.valid ? "ok" : "err");
+      populateAiModal(cfg);
+      updateProviderBadge(cfg.active);
+      showFeedback(
+        els.aiConfigFeedback,
+        `已恢复 .env 默认配置：${cfg.active.provider} (${cfg.active.model})。`,
+        "ok"
+      );
     } catch (err) {
-      showFeedback(els.verifyResult, `校验失败：${err.message}`, "err");
+      showFeedback(els.aiConfigFeedback, err.message, "err");
     } finally {
-      els.verifyDigestBtn.disabled = false;
-    }
-  });
-
-  els.copyDigestBtn.addEventListener("click", async () => {
-    if (!state.lastDigest) return;
-    try {
-      await navigator.clipboard.writeText(JSON.stringify(state.lastDigest, null, 2));
-      showFeedback(els.verifyResult, "已复制带 RSA 签名的 JSON 简报。", "ok");
-    } catch (err) {
-      showFeedback(els.verifyResult, `复制失败（浏览器剪贴板权限受限）：${err.message}`, "err");
+      els.resetAiConfigBtn.disabled = false;
     }
   });
 
@@ -949,7 +994,7 @@
     if (e.key !== "Escape") return;
     if (!els.emailModal.classList.contains("hidden")) closeEmailModal();
     if (!els.subscribersModal.classList.contains("hidden")) closeSubscribersModal();
-    if (!els.digestModal.classList.contains("hidden")) closeDigestModal();
+    if (!els.aiModal.classList.contains("hidden")) closeAiModal();
   });
 
   // Init

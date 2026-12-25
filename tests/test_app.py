@@ -18,6 +18,7 @@ from src.nlp import (
     _offline_sentiment,
     analyze_article,
     analyze_offline,
+    clear_runtime_ai_override,
     get_active_provider,
     reset_llm_circuit_breaker,
 )
@@ -312,6 +313,7 @@ def test_db_memory_bare_path_json_each_and_sent_tracking(tmp_path):
 
 
 def test_llm_gemini_header_and_openai_circuit_breaker(monkeypatch):
+    clear_runtime_ai_override()
     reset_llm_circuit_breaker()
 
     # Gemini must pass API key in x-goog-api-key header, NOT in the URL
@@ -876,3 +878,104 @@ def test_cli_list_subscribers(tmp_path, monkeypatch, capsys):
     assert rc == 0
     assert "team@example.com" in out
     assert "ai,chips" in out
+
+
+def test_ai_model_switcher_api_persistence_and_validation(tmp_path, monkeypatch):
+    db_file = str(tmp_path / "ai_cfg.db")
+    keys_dir = str(tmp_path / "ai_keys")
+    monkeypatch.setattr(Config, "AI_PROVIDER", "auto")
+    monkeypatch.setattr(Config, "GEMINI_API_KEY", "fake-gemini-key")
+    monkeypatch.setattr(Config, "GEMINI_MODEL", "gemini-2.5-flash")
+    monkeypatch.setattr(Config, "OPENAI_API_KEY", "")
+    monkeypatch.setattr(Config, "OLLAMA_BASE_URL", "")
+    monkeypatch.setattr(Config, "DATABASE_URL", "")
+    monkeypatch.setattr(Config, "SUPABASE_URL", "")
+
+    app = create_app(db_path=db_file, keys_dir=keys_dir)
+    app.config["TESTING"] = True
+    c = app.test_client()
+
+    # Default resolves to Gemini from env
+    r_get = c.get("/api/ai/config")
+    assert r_get.status_code == 200
+    d_get = r_get.get_json()
+    assert d_get["active"]["provider"] == "gemini"
+    assert d_get["active"]["model"] == "gemini-2.5-flash"
+
+    # Switch to a different Gemini model
+    r_upd = c.post("/api/ai/config", json={"provider": "gemini", "model": "gemini-2.5-pro"})
+    assert r_upd.status_code == 200
+    assert r_upd.get_json()["active"] == {"provider": "gemini", "model": "gemini-2.5-pro"}
+
+    # Switching to unconfigured provider fails with 400
+    assert c.post("/api/ai/config", json={"provider": "openai", "model": "gpt-4o"}).status_code == 400
+    # Invalid Gemini model path characters fail with 400
+    assert c.post("/api/ai/config", json={"provider": "gemini", "model": "../evil"}).status_code == 400
+
+    # Persists across app restart
+    app2 = create_app(db_path=db_file, keys_dir=keys_dir)
+    app2.config["TESTING"] = True
+    c2 = app2.test_client()
+    assert c2.get("/api/ai/config").get_json()["active"] == {
+        "provider": "gemini",
+        "model": "gemini-2.5-pro",
+    }
+
+    # Switch to offline mode and then reset back to .env defaults
+    r_off = c2.post("/api/ai/config", json={"provider": "offline", "model": ""})
+    assert r_off.status_code == 200
+    assert r_off.get_json()["active"]["provider"] == "offline"
+
+    r_reset = c2.post("/api/ai/config", json={"reset": True})
+    assert r_reset.status_code == 200
+    assert r_reset.get_json()["active"] == {"provider": "gemini", "model": "gemini-2.5-flash"}
+    clear_runtime_ai_override()
+
+
+def test_gui_display_capped_at_60_while_db_retains_all_and_bookmarks(tmp_path, monkeypatch):
+    db_file = str(tmp_path / "cap60.db")
+    keys_dir = str(tmp_path / "cap60_keys")
+    monkeypatch.setattr(Config, "MAX_ARTICLES", 60)
+    monkeypatch.setattr(Config, "DATABASE_URL", "")
+    monkeypatch.setattr(Config, "SUPABASE_URL", "")
+
+    # Pre-seed 65 articles directly in DB, with the oldest one (#1) bookmarked
+    db = NewsDB(db_path=db_file)
+    for i in range(1, 66):
+        db.upsert_article(
+            {
+                "content_hash": sha256_fingerprint(f"article-{i}"),
+                "url": f"https://example.com/art/{i}",
+                "source_id": "qbitai",
+                "source_name": "量子位",
+                "title_zh": f"测试科技新闻 #{i}",
+                "original_text": f"正文内容 {i}",
+                "summary_zh": f"摘要 {i}",
+                "topics": ["ai"],
+                "sentiment": "neutral",
+                "sentiment_scores": {"positive": 0.2, "neutral": 0.6, "negative": 0.2},
+                "bookmarked": i == 1,
+            }
+        )
+    assert db.get_stats()["total_articles"] == 65
+
+    app = create_app(db_path=db_file, keys_dir=keys_dir)
+    app.config["TESTING"] = True
+    c = app.test_client()
+
+    # GUI display is capped at 60 newest (#6..#65), while DB retains all 65
+    resp = c.get("/api/articles?limit=100")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["count"] == 60
+    assert data["stats"]["total_articles"] == 65
+    urls = {a["url"] for a in data["articles"]}
+    assert "https://example.com/art/65" in urls
+    assert "https://example.com/art/1" not in urls
+
+    # Older bookmarked article (#1) is still safely preserved and accessible via My Bookmarks
+    bm_resp = c.get("/api/articles?bookmarked=true")
+    assert bm_resp.status_code == 200
+    bm_data = bm_resp.get_json()
+    assert bm_data["count"] == 1
+    assert bm_data["articles"][0]["url"] == "https://example.com/art/1"

@@ -598,7 +598,7 @@ def select_daily_edition_articles(
 
 def send_daily_editions(
     db: Any,
-    signer: Any,
+    signer: Any = None,
     to_email: Optional[str] = None,
     subscribers: Optional[List[Dict[str, Any]]] = None,
     per_edition: int = 5,
@@ -631,13 +631,10 @@ def send_daily_editions(
                     }
                 )
                 continue
-            signed = signer.sign_digest(articles, topic=ed["topic"])
             sample_token = matching_subs[0].get("unsubscribe_token") if matching_subs else None
             rendered = build_digest_email(
                 articles=articles,
                 topic=ed["topic"],
-                key_fingerprint=signed["key_fingerprint"],
-                payload_sha256=signed["payload_sha256"],
                 edition_index=ed["edition_index"],
                 edition_total=ed["edition_total"],
                 unsubscribe_token=sample_token or None,
@@ -733,7 +730,6 @@ def send_daily_editions(
                 )
                 continue
 
-            signed = signer.sign_digest(articles, topic=ed["topic"])
             ed_delivered: List[str] = []
             ed_errors: List[str] = []
             ed_subject = ""
@@ -742,8 +738,6 @@ def send_daily_editions(
                 rendered = build_digest_email(
                     articles=articles,
                     topic=ed["topic"],
-                    key_fingerprint=signed["key_fingerprint"],
-                    payload_sha256=signed["payload_sha256"],
                     edition_index=ed["edition_index"],
                     edition_total=ed["edition_total"],
                     unsubscribe_token=sub.get("unsubscribe_token") or None,

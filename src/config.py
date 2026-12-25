@@ -31,6 +31,7 @@ class Config:
     OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b").strip()
 
     DEFAULT_LANG = os.getenv("DEFAULT_LANG", "zh").strip().lower()
+    MAX_ARTICLES = max(1, int(os.getenv("MAX_ARTICLES", "60")))
     REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "12"))
     MAX_RESPONSE_BYTES = int(os.getenv("MAX_RESPONSE_BYTES", str(3 * 1024 * 1024)))
     DIGEST_TIMEZONE = os.getenv("DIGEST_TIMEZONE", "America/Vancouver").strip() or "America/Vancouver"

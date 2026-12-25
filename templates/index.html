@@ -18,19 +18,17 @@
       </div>
 
       <div class="topbar-controls">
-        <div class="provider-pill" id="providerPill" title="当前摘要引擎">
+        <button type="button" class="provider-pill" id="providerPill" title="点击切换 AI 摘要模型">
           <span class="dot"></span>
           <span id="providerLabel">检测引擎中...</span>
-        </div>
+          <span class="pill-caret">切换</span>
+        </button>
 
         <button class="btn btn-secondary" id="openSubscribersBtn" title="管理 Neon Postgres / 本地邮件订阅列表">
           订阅管理
         </button>
         <button class="btn btn-secondary" id="openEmailBtn" title="发送中文科技新闻邮件简报">
           发送邮件简报
-        </button>
-        <button class="btn btn-ghost" id="openDigestBtn" title="导出 RSA-2048 签名简报">
-          RSA 签名
         </button>
         <button class="btn btn-primary" id="fetchNowBtn">
           抓取最新资讯
@@ -45,7 +43,7 @@
       <div class="analyzer-header">
         <div>
           <h2>即时 TL;DR 摘要分析</h2>
-          <p class="muted">粘贴任意中文科技文章链接或正文，自动抓取、生成中文核心摘要、主题分类及情绪评分。</p>
+          <p class="muted">粘贴任意中文科技文章链接或正文，自动抓取并生成中文核心摘要与主题分类。</p>
         </div>
       </div>
       <div class="analyzer-form">
@@ -68,20 +66,16 @@
     <!-- 数据概览 -->
     <section class="stats-grid" id="statsGrid">
       <div class="stat-card">
-        <span class="stat-label">已收录资讯</span>
+        <span class="stat-label">已收录资讯（页面最多显示 60 篇）</span>
         <strong class="stat-value" id="statTotal">0</strong>
       </div>
       <div class="stat-card">
-        <span class="stat-label">积极 / 中性 / 警示</span>
-        <strong class="stat-value stat-sent" id="statSentiment">0 / 0 / 0</strong>
+        <span class="stat-label">已收藏资讯</span>
+        <strong class="stat-value" id="statBookmarked">0</strong>
       </div>
       <div class="stat-card stat-card-action" id="statSubscribersCard" role="button" tabindex="0" title="点击管理订阅列表">
         <span class="stat-label">邮件订阅者</span>
         <strong class="stat-value stat-email" id="statEmail">{{ default_email or '加载中...' }}</strong>
-      </div>
-      <div class="stat-card">
-        <span class="stat-label">RSA 密钥指纹</span>
-        <strong class="stat-value mono" id="statKeyFp">—</strong>
       </div>
     </section>
 
@@ -102,12 +96,6 @@
           class="input-control"
           placeholder="搜索已收录新闻（如 DeepSeek、RSA、比特币、漏洞、芯片）..."
         />
-        <select id="sentimentFilter" class="input-control">
-          <option value="all">全部情绪</option>
-          <option value="positive">积极</option>
-          <option value="neutral">中性</option>
-          <option value="negative">警示/负面</option>
-        </select>
         <select id="sourceFilter" class="input-control">
           <option value="all">全部来源</option>
           {% for s in sources %}
@@ -266,24 +254,45 @@
     </div>
   </div>
 
-  <!-- RSA 签名弹窗 -->
-  <div id="digestModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="digestModalTitle">
-    <div class="modal-backdrop" id="closeDigestBackdrop"></div>
+  <!-- AI 模型切换弹窗 -->
+  <div id="aiModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="aiModalTitle">
+    <div class="modal-backdrop" id="closeAiBackdrop"></div>
     <div class="modal-content">
       <div class="modal-header">
-        <h3 id="digestModalTitle">RSA-2048 签名简报</h3>
-        <button class="icon-btn" id="closeDigestBtn" aria-label="关闭">✕</button>
+        <h3 id="aiModalTitle">切换 AI 摘要模型</h3>
+        <button class="icon-btn" id="closeAiBtn" aria-label="关闭">✕</button>
       </div>
+
       <p class="muted">
-        将当前筛选的新闻简报导出为规范 JSON，并使用本地 <strong>RSA-2048-PSS + SHA-256</strong> 私钥签名，用于防篡改校验。
+        随时切换新闻抓取、即时摘要与“重新摘要”所使用的模型。设置保存在本地数据库中，重启后依然生效。
       </p>
-      <div class="modal-actions">
-        <button class="btn btn-primary" id="generateDigestBtn">生成并签名</button>
-        <button class="btn btn-secondary" id="verifyDigestBtn" disabled>校验签名</button>
-        <button class="btn btn-ghost" id="copyDigestBtn" disabled>复制 JSON</button>
-      </div>
-      <div id="verifyResult" class="feedback hidden"></div>
-      <pre id="digestOutput" class="code-box">点击“生成并签名”导出带数字签名的中文简报。</pre>
+
+      <form id="aiConfigForm" class="sub-form" novalidate>
+        <label class="field-group">
+          <span>摘要引擎 / 提供商</span>
+          <select id="aiProviderSelect" class="input-control"></select>
+        </label>
+
+        <label class="field-group" id="aiModelFieldGroup">
+          <span>模型名称（可点选下方常用模型，或手动输入任意模型 ID）</span>
+          <input
+            type="text"
+            id="aiModelInput"
+            class="input-control"
+            placeholder="留空则使用该提供商在 .env 中的默认模型"
+            maxlength="200"
+          />
+        </label>
+
+        <div id="aiPresetRow" class="ai-presets hidden"></div>
+
+        <div class="modal-actions">
+          <button type="submit" class="btn btn-primary" id="saveAiConfigBtn">应用模型</button>
+          <button type="button" class="btn btn-ghost" id="resetAiConfigBtn">恢复 .env 默认</button>
+        </div>
+      </form>
+
+      <div id="aiConfigFeedback" class="feedback hidden"></div>
     </div>
   </div>
 

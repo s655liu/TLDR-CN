@@ -14,7 +14,6 @@ import sys
 from typing import Optional, Sequence
 
 from src.config import TOPIC_DEFINITIONS
-from src.crypto_utils import DigestSigner
 from src.db import NewsDB
 from src.emailer import build_digest_email, send_daily_editions, send_digest_email
 from src.pipeline import run_fetch_pipeline
@@ -55,7 +54,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     limit = min(max(args.limit, 1), 30)
 
     db = NewsDB()
-    signer = DigestSigner()
     sub_store = SubscriberStore(db=db)
 
     if args.list_subscribers:
@@ -101,13 +99,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not articles:
             print("[TL-DR CN] 未找到可发送的新闻。")
             return 0
-        signed = signer.sign_digest(articles, topic=args.topic)
         if args.dry_run:
             preview = build_digest_email(
                 articles=articles,
                 topic=args.topic,
-                key_fingerprint=signed["key_fingerprint"],
-                payload_sha256=signed["payload_sha256"],
             )
             print("\n" + preview["subject"])
             print(preview["plain_text"])
@@ -118,8 +113,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             to_email=explicit_to or None,
             subscribers=active_subscribers,
             topic=args.topic,
-            key_fingerprint=signed["key_fingerprint"],
-            payload_sha256=signed["payload_sha256"],
         )
         db.mark_articles_sent([a["id"] for a in articles if a.get("id") is not None])
         print(
@@ -131,7 +124,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # Default: send all 7 themed daily editions (5 CN Tech + 2 Mark Carney)
     batch = send_daily_editions(
         db=db,
-        signer=signer,
         to_email=explicit_to or None,
         subscribers=active_subscribers,
         per_edition=per_edition,
