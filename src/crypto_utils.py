@@ -34,6 +34,21 @@ class DigestSigner:
         self.public_key_path = os.path.join(self.keys_dir, "digest_public.pem")
         self._private_key = self._load_or_create_keypair()
 
+    def _write_private_key_file(self, priv_pem: bytes) -> None:
+        if os.name != "nt":
+            fd = os.open(self.private_key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(priv_pem)
+            finally:
+                try:
+                    os.chmod(self.private_key_path, 0o600)
+                except OSError:
+                    pass
+        else:
+            with open(self.private_key_path, "wb") as f:
+                f.write(priv_pem)
+
     def _load_or_create_keypair(self):
         if os.path.exists(self.private_key_path):
             with open(self.private_key_path, "rb") as f:
@@ -49,8 +64,7 @@ class DigestSigner:
             encoding=serialization.Encoding.PEM,
             format=serialization.PublicFormat.SubjectPublicKeyInfo,
         )
-        with open(self.private_key_path, "wb") as f:
-            f.write(priv_pem)
+        self._write_private_key_file(priv_pem)
         with open(self.public_key_path, "wb") as f:
             f.write(pub_pem)
         return private_key
@@ -113,13 +127,28 @@ class DigestSigner:
     ) -> Dict[str, Any]:
         """Verify an RSA-PSS signature over a digest payload."""
         try:
-            pub_key = (
-                serialization.load_pem_public_key(public_key_pem.encode("utf-8"))
-                if public_key_pem
-                else self._private_key.public_key()
-            )
+            if public_key_pem:
+                pub_key = serialization.load_pem_public_key(public_key_pem.encode("utf-8"))
+                supplied_fp = hashlib.sha256(
+                    pub_key.public_bytes(
+                        encoding=serialization.Encoding.PEM,
+                        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+                    )
+                ).hexdigest()[:16]
+                trusted_server_key = supplied_fp == self.key_fingerprint()
+            else:
+                pub_key = self._private_key.public_key()
+                trusted_server_key = True
+
+            if not isinstance(pub_key, rsa.RSAPublicKey) or pub_key.key_size < 2048:
+                return {
+                    "valid": False,
+                    "trusted_server_key": False,
+                    "message": "Unsupported public key: requires an RSA key of at least 2048 bits.",
+                }
+
             raw = canonical_json_bytes(digest_payload)
-            sig = base64.b64decode(signature_b64)
+            sig = base64.b64decode(signature_b64, validate=True)
             pub_key.verify(
                 sig,
                 raw,
@@ -129,15 +158,26 @@ class DigestSigner:
                 ),
                 hashes.SHA256(),
             )
+            msg = (
+                "RSA-2048-PSS signature verified with this server's key — digest is authentic and untampered."
+                if trusted_server_key
+                else "RSA-2048-PSS signature is mathematically valid for the supplied external key (not signed by this server)."
+            )
             return {
                 "valid": True,
+                "trusted_server_key": trusted_server_key,
                 "payload_sha256": hashlib.sha256(raw).hexdigest(),
-                "message": "RSA-2048-PSS signature verified — digest is authentic and untampered.",
+                "message": msg,
             }
         except InvalidSignature:
             return {
                 "valid": False,
+                "trusted_server_key": False,
                 "message": "Invalid RSA signature — digest may have been modified.",
             }
         except Exception as exc:
-            return {"valid": False, "message": f"Verification error: {exc}"}
+            return {
+                "valid": False,
+                "trusted_server_key": False,
+                "message": f"Verification error: {exc}",
+            }

@@ -8,3 +8,5 @@ data/
 *.pem
 .pytest_cache/
 .DS_Store
+.neon
+node_modules/

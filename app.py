@@ -1,8 +1,9 @@
 """TL-DR CN — 中国科技新闻抓取、AI 摘要与邮件简报平台 (Flask App)."""
 
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+import html
+from typing import Any, Dict, Optional, Tuple
+from urllib.parse import urlparse
 
 from flask import Flask, jsonify, render_template, request
 
@@ -10,81 +11,100 @@ from src.config import CHINESE_TECH_FEEDS, Config, DAILY_EDITIONS, TOPIC_DEFINIT
 from src.crypto_utils import DigestSigner, sha256_fingerprint
 from src.db import NewsDB
 from src.emailer import build_digest_email, get_email_status, send_daily_editions, send_digest_email
-from src.fetcher import fetch_chinese_tech_news
 from src.nlp import analyze_article, get_active_provider
+from src.pipeline import run_fetch_pipeline
 from src.scraper import is_valid_url, scrape_url
+from src.subscribers import SubscriberStore
+
+_VALID_TOPICS = {"all", *TOPIC_DEFINITIONS.keys()}
+_VALID_SENTIMENTS = {"all", "positive", "neutral", "negative"}
 
 
-def run_fetch_pipeline(
-    db: NewsDB,
-    topic: str = "all",
-    source_ids: Optional[List[str]] = None,
-    custom_keyword: Optional[str] = None,
-    limit_per_feed: int = 6,
-    max_total: int = 20,
-    use_llm: bool = True,
-) -> Dict[str, Any]:
-    """Shared fetch + summarize + store pipeline used by both web API and CLI."""
-    started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    fetched = fetch_chinese_tech_news(
-        topic=topic,
-        source_ids=source_ids,
-        custom_keyword=custom_keyword,
-        limit_per_feed=limit_per_feed,
-        max_total=max_total,
-    )
+def _get_json_body() -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[Any, int]]]:
+    """Safely parse request JSON body as a dict; reject non-object payloads with 400."""
+    raw_len = request.content_length or 0
+    if raw_len == 0 and not request.data:
+        return {}, None
+    parsed = request.get_json(silent=True)
+    if parsed is None:
+        return None, (jsonify({"success": False, "error": "请求体必须为合法的 JSON 对象。"}), 400)
+    if not isinstance(parsed, dict):
+        return None, (jsonify({"success": False, "error": "请求体必须为 JSON 对象（非数组或纯值）。"}), 400)
+    return parsed, None
 
-    pending: List[Dict[str, Any]] = []
-    for item in fetched["items"]:
-        content_hash = sha256_fingerprint(f"{item['title_zh']}\n{item['original_text']}")
-        if db.get_by_url(item["url"]) or db.get_by_hash(content_hash):
-            continue
-        item["content_hash"] = content_hash
-        pending.append(item)
 
-    def _process(item: Dict[str, Any]) -> Dict[str, Any]:
-        nlp_res = analyze_article(
-            title=item["title_zh"],
-            text=item["original_text"],
-            seed_topics=item.get("topics"),
-            use_llm=use_llm,
-        )
-        return {**item, **nlp_res, "is_custom": False}
-
-    workers = 3 if (use_llm and get_active_provider()["provider"] != "offline") else 6
-    new_articles: List[Dict[str, Any]] = []
-    if pending:
-        with ThreadPoolExecutor(max_workers=min(workers, len(pending))) as pool:
-            analyzed_items = list(pool.map(_process, pending))
-        for art in analyzed_items:
-            saved = db.upsert_article(art, force_update=False)
-            if saved.get("created"):
-                new_articles.append(saved["article"])
-
-    db.record_fetch_run(
-        started_at=started_at,
-        topic_filter=custom_keyword or topic,
-        total_fetched=len(fetched["items"]),
-        new_added=len(new_articles),
-        sources_ok=fetched["sources_ok"],
-        sources_failed=fetched["sources_failed"],
-        details={"sources": fetched["sources_report"]},
-    )
-
-    return {
-        "total_fetched": len(fetched["items"]),
-        "new_added": len(new_articles),
-        "sources_ok": fetched["sources_ok"],
-        "sources_failed": fetched["sources_failed"],
-        "sources_report": fetched["sources_report"],
-        "new_articles": new_articles,
-    }
+def _parse_int_param(
+    raw: Any,
+    *,
+    default: int,
+    min_val: int,
+    max_val: int,
+    name: str,
+) -> Tuple[Optional[int], Optional[Tuple[Any, int]]]:
+    if raw is None or raw == "":
+        return default, None
+    if isinstance(raw, bool):
+        return None, (jsonify({"success": False, "error": f"参数 {name} 必须为整数。"}), 400)
+    try:
+        value = int(raw)
+    except (ValueError, TypeError):
+        return None, (jsonify({"success": False, "error": f"参数 {name} 必须为整数。"}), 400)
+    return min(max(value, min_val), max_val), None
 
 
 def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
     app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024  # 2 MB max request body
     db = NewsDB(db_path=db_path)
     signer = DigestSigner(keys_dir=keys_dir)
+    subscriber_store = SubscriberStore(db=db)
+
+    @app.before_request
+    def _csrf_and_content_type_guard():
+        if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+            return None
+        if not request.path.startswith("/api/"):
+            return None
+
+        # Reject cross-site browser requests (mitigates local-server CSRF)
+        sec_fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+            return jsonify({"success": False, "error": "已拒绝跨站请求（CSRF 防护）。"}), 403
+
+        origin = (request.headers.get("Origin") or "").strip()
+        if origin:
+            origin_host = urlparse(origin).netloc.lower()
+            if origin_host and origin_host != request.host.lower():
+                return jsonify({"success": False, "error": "已拒绝跨来源请求（Origin 不匹配）。"}), 403
+
+        # Reject non-JSON request bodies (e.g., CORS-safelisted text/plain or form-urlencoded)
+        if request.data and not request.is_json:
+            return jsonify({"success": False, "error": "Content-Type 必须为 application/json。"}), 415
+        return None
+
+    @app.errorhandler(404)
+    def _handle_404(err):
+        if request.path.startswith("/api/"):
+            return jsonify({"success": False, "error": "接口不存在。"}), 404
+        return err
+
+    @app.errorhandler(405)
+    def _handle_405(err):
+        if request.path.startswith("/api/"):
+            return jsonify({"success": False, "error": "不支持的 HTTP 方法。"}), 405
+        return err
+
+    @app.errorhandler(413)
+    def _handle_413(err):
+        if request.path.startswith("/api/"):
+            return jsonify({"success": False, "error": "请求内容过大（上限 2MB）。"}), 413
+        return err
+
+    @app.errorhandler(500)
+    def _handle_500(err):
+        if request.path.startswith("/api/"):
+            return jsonify({"success": False, "error": "服务器内部错误。"}), 500
+        return err
 
     @app.route("/")
     def index():
@@ -92,6 +112,7 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
             "index.html",
             app_name=Config.APP_NAME,
             topics=TOPIC_DEFINITIONS,
+            editions=DAILY_EDITIONS,
             sources=CHINESE_TECH_FEEDS,
             default_email=Config.EMAIL_TO,
         )
@@ -104,6 +125,8 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
                 "app_name": Config.APP_NAME,
                 "ai": get_active_provider(),
                 "email": get_email_status(),
+                "subscribers": subscriber_store.status(),
+                "editions": DAILY_EDITIONS,
                 "rsa_key_fingerprint": signer.key_fingerprint(),
                 "topics": TOPIC_DEFINITIONS,
                 "sources": [
@@ -126,8 +149,22 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
         source_id = request.args.get("source", "all").strip()
         query = request.args.get("q", "").strip()
         bookmarked_only = request.args.get("bookmarked", "false").lower() in ("1", "true", "yes")
-        limit = min(max(int(request.args.get("limit", "40")), 1), 100)
-        offset = max(int(request.args.get("offset", "0")), 0)
+
+        if topic not in _VALID_TOPICS:
+            return jsonify({"success": False, "error": f"无效的主题筛选：{topic}"}), 400
+        if sentiment not in _VALID_SENTIMENTS:
+            return jsonify({"success": False, "error": f"无效的情绪筛选：{sentiment}"}), 400
+
+        limit, err = _parse_int_param(
+            request.args.get("limit", "40"), default=40, min_val=1, max_val=100, name="limit"
+        )
+        if err:
+            return err
+        offset, err = _parse_int_param(
+            request.args.get("offset", "0"), default=0, min_val=0, max_val=100000, name="offset"
+        )
+        if err:
+            return err
 
         articles = db.list_articles(
             topic=topic,
@@ -149,12 +186,33 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
 
     @app.route("/api/fetch", methods=["POST"])
     def fetch_news():
-        body = request.get_json(silent=True) or {}
+        body, err = _get_json_body()
+        if err:
+            return err
+
         topic = str(body.get("topic", "all")).strip()
-        source_ids = body.get("sources") or None
-        custom_keyword = (body.get("keyword") or "").strip() or None
-        limit_per_feed = min(max(int(body.get("limit_per_feed", 6)), 1), 20)
-        max_total = min(max(int(body.get("max_total", 20)), 1), 60)
+        if topic not in _VALID_TOPICS:
+            return jsonify({"success": False, "error": f"无效的主题：{topic}"}), 400
+
+        raw_sources = body.get("sources")
+        if raw_sources is not None:
+            if not isinstance(raw_sources, list) or not all(isinstance(s, str) for s in raw_sources):
+                return jsonify({"success": False, "error": "sources 参数必须为字符串数组。"}), 400
+            source_ids = [s.strip() for s in raw_sources if s.strip()] or None
+        else:
+            source_ids = None
+
+        custom_keyword = str(body.get("keyword") or "").strip() or None
+        limit_per_feed, err = _parse_int_param(
+            body.get("limit_per_feed", 6), default=6, min_val=1, max_val=20, name="limit_per_feed"
+        )
+        if err:
+            return err
+        max_total, err = _parse_int_param(
+            body.get("max_total", 20), default=20, min_val=1, max_val=60, name="max_total"
+        )
+        if err:
+            return err
         use_llm = bool(body.get("use_llm", True))
 
         res = run_fetch_pipeline(
@@ -178,7 +236,10 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
     @app.route("/api/analyze", methods=["POST"])
     def analyze_custom():
         """Classic TL-DR endpoint: paste any URL or Chinese text for instant TL;DR."""
-        body = request.get_json(silent=True) or {}
+        body, err = _get_json_body()
+        if err:
+            return err
+
         input_data = str(body.get("input_data", "")).strip()
         force = bool(body.get("force", False))
         use_llm = bool(body.get("use_llm", True))
@@ -226,10 +287,11 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
             **nlp_res,
         }
         saved = db.upsert_article(record, force_update=force)
+        was_cached = (not saved.get("created")) and (not saved.get("updated"))
         return jsonify(
             {
                 "success": True,
-                "cached": False,
+                "cached": was_cached,
                 "article": saved["article"],
                 "stats": db.get_stats(),
             }
@@ -241,17 +303,22 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
         if not existing:
             return jsonify({"success": False, "error": "未找到该文章"}), 404
 
-        body = request.get_json(silent=True) or {}
+        body, err = _get_json_body()
+        if err:
+            return err
+
         use_llm = bool(body.get("use_llm", True))
         scrape_full = bool(body.get("scrape_full", False))
 
         raw_text = existing["original_text"]
         title = existing["title_zh"]
+        content_hash = existing["content_hash"]
         if scrape_full and is_valid_url(existing["url"]):
             try:
                 scraped = scrape_url(existing["url"])
                 if len(scraped["content"]) > len(raw_text):
                     raw_text = scraped["content"]
+                    content_hash = sha256_fingerprint(f"{title}\n{raw_text}")
             except Exception:
                 pass
 
@@ -263,6 +330,7 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
         )
         updated_payload = {
             **existing,
+            "content_hash": content_hash,
             "original_text": raw_text,
             **nlp_res,
         }
@@ -285,10 +353,18 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
 
     @app.route("/api/digest/sign", methods=["POST"])
     def sign_digest():
-        body = request.get_json(silent=True) or {}
+        body, err = _get_json_body()
+        if err:
+            return err
         topic = str(body.get("topic", "all")).strip()
+        if topic not in _VALID_TOPICS:
+            return jsonify({"success": False, "error": f"无效的主题：{topic}"}), 400
         bookmarked_only = bool(body.get("bookmarked_only", False))
-        limit = min(max(int(body.get("limit", 10)), 1), 30)
+        limit, err = _parse_int_param(
+            body.get("limit", 10), default=10, min_val=1, max_val=30, name="limit"
+        )
+        if err:
+            return err
 
         articles = db.list_articles(
             topic=topic,
@@ -300,12 +376,14 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
 
     @app.route("/api/digest/verify", methods=["POST"])
     def verify_digest():
-        body = request.get_json(silent=True) or {}
+        body, err = _get_json_body()
+        if err:
+            return err
         digest_payload = body.get("digest")
         signature_b64 = body.get("signature_b64", "")
         public_key_pem = body.get("public_key_pem") or None
 
-        if not isinstance(digest_payload, dict) or not signature_b64:
+        if not isinstance(digest_payload, dict) or not isinstance(signature_b64, str) or not signature_b64:
             return (
                 jsonify({"success": False, "error": "缺少 digest 或 signature_b64 参数。"}),
                 400,
@@ -315,10 +393,18 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
 
     @app.route("/api/email/preview", methods=["POST"])
     def preview_email():
-        body = request.get_json(silent=True) or {}
+        body, err = _get_json_body()
+        if err:
+            return err
         topic = str(body.get("topic", "all")).strip()
+        if topic not in _VALID_TOPICS:
+            return jsonify({"success": False, "error": f"无效的主题：{topic}"}), 400
         bookmarked_only = bool(body.get("bookmarked_only", False))
-        limit = min(max(int(body.get("limit", 12)), 1), 30)
+        limit, err = _parse_int_param(
+            body.get("limit", 12), default=12, min_val=1, max_val=30, name="limit"
+        )
+        if err:
+            return err
 
         articles = db.list_articles(
             topic=topic,
@@ -343,11 +429,19 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
 
     @app.route("/api/email/send", methods=["POST"])
     def send_email():
-        body = request.get_json(silent=True) or {}
+        body, err = _get_json_body()
+        if err:
+            return err
         topic = str(body.get("topic", "all")).strip()
+        if topic not in _VALID_TOPICS:
+            return jsonify({"success": False, "error": f"无效的主题：{topic}"}), 400
         bookmarked_only = bool(body.get("bookmarked_only", False))
-        limit = min(max(int(body.get("limit", 12)), 1), 30)
-        to_email = (body.get("to_email") or Config.EMAIL_TO).strip()
+        limit, err = _parse_int_param(
+            body.get("limit", 12), default=12, min_val=1, max_val=30, name="limit"
+        )
+        if err:
+            return err
+        to_email = str(body.get("to_email") or "").strip()
         fetch_first = bool(body.get("fetch_first", False))
 
         if fetch_first:
@@ -362,14 +456,23 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
             return jsonify({"success": False, "error": "当前没有可发送的新闻，请先点击抓取新闻。"}), 400
 
         signed = signer.sign_digest(articles, topic=topic)
+        active_subs = None
+        if not to_email:
+            try:
+                active_subs = subscriber_store.list_subscribers(active_only=True)
+            except Exception as exc:
+                return jsonify({"success": False, "error": f"读取订阅列表失败：{exc}"}), 502
+
         try:
             result = send_digest_email(
                 articles=articles,
-                to_email=to_email,
+                to_email=to_email or None,
+                subscribers=active_subs,
                 topic=topic,
                 key_fingerprint=signed["key_fingerprint"],
                 payload_sha256=signed["payload_sha256"],
             )
+            db.mark_articles_sent([a["id"] for a in articles if a.get("id") is not None])
             return jsonify({"success": True, **result})
         except (ValueError, RuntimeError) as exc:
             return jsonify({"success": False, "error": str(exc)}), 400
@@ -379,11 +482,24 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
     @app.route("/api/email/send-daily", methods=["POST"])
     def send_daily_batch():
         """Fetch fresh news and send all 7 themed TL-DR CN daily editions (5 CN Tech + 2 Mark Carney)."""
-        body = request.get_json(silent=True) or {}
-        to_email = (body.get("to_email") or Config.EMAIL_TO).strip()
-        per_edition = min(max(int(body.get("per_edition", 5)), 1), 10)
+        body, err = _get_json_body()
+        if err:
+            return err
+        to_email = str(body.get("to_email") or "").strip()
+        per_edition, err = _parse_int_param(
+            body.get("per_edition", 5), default=5, min_val=1, max_val=10, name="per_edition"
+        )
+        if err:
+            return err
         fetch_first = bool(body.get("fetch_first", True))
         dry_run = bool(body.get("dry_run", False))
+
+        active_subs = None
+        if not to_email:
+            try:
+                active_subs = subscriber_store.list_subscribers(active_only=True)
+            except Exception as exc:
+                return jsonify({"success": False, "error": f"读取订阅列表失败：{exc}"}), 502
 
         if fetch_first:
             run_fetch_pipeline(
@@ -397,7 +513,8 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
             batch = send_daily_editions(
                 db=db,
                 signer=signer,
-                to_email=to_email,
+                to_email=to_email or None,
+                subscribers=active_subs,
                 per_edition=per_edition,
                 dry_run=dry_run,
             )
@@ -407,10 +524,158 @@ def create_app(db_path: str = None, keys_dir: str = None) -> Flask:
         except Exception as exc:
             return jsonify({"success": False, "error": f"批量发送失败：{exc}"}), 502
 
+    @app.route("/api/subscribers", methods=["GET"])
+    def list_subscribers():
+        try:
+            subs = subscriber_store.list_subscribers(active_only=False)
+            return jsonify(
+                {
+                    "success": True,
+                    "backend": subscriber_store.backend,
+                    "remote_configured": Config.postgres_enabled() or Config.supabase_enabled(),
+                    "neon_configured": Config.postgres_enabled(),
+                    "supabase_configured": Config.supabase_enabled(),
+                    "subscribers": subs,
+                    "active_count": sum(1 for s in subs if s.get("active")),
+                    "total_count": len(subs),
+                    "editions_meta": DAILY_EDITIONS,
+                }
+            )
+        except Exception as exc:
+            return jsonify({"success": False, "error": str(exc)}), 502
+
+    @app.route("/api/subscribers", methods=["POST"])
+    def upsert_subscriber():
+        body, err = _get_json_body()
+        if err:
+            return err
+        email = str(body.get("email") or "").strip()
+        name = str(body.get("name") or "").strip()
+        editions = body.get("editions")
+        active = bool(body.get("active", True))
+        try:
+            res = subscriber_store.upsert_subscriber(
+                email=email,
+                editions=editions,
+                name=name,
+                active=active,
+            )
+            return (
+                jsonify(
+                    {
+                        "success": True,
+                        "backend": subscriber_store.backend,
+                        **res,
+                        "status": subscriber_store.status(),
+                    }
+                ),
+                201 if res["created"] else 200,
+            )
+        except ValueError as exc:
+            return jsonify({"success": False, "error": str(exc)}), 400
+        except Exception as exc:
+            return jsonify({"success": False, "error": str(exc)}), 502
+
+    @app.route("/api/subscribers/<subscriber_id>", methods=["PATCH"])
+    def update_subscriber(subscriber_id: str):
+        body, err = _get_json_body()
+        if err:
+            return err
+        editions = body.get("editions") if "editions" in body else None
+        active = bool(body["active"]) if "active" in body else None
+        name = str(body["name"]) if "name" in body else None
+        try:
+            updated = subscriber_store.update_subscriber(
+                subscriber_id,
+                editions=editions,
+                active=active,
+                name=name,
+            )
+            if not updated:
+                return jsonify({"success": False, "error": "未找到该订阅者。"}), 404
+            return jsonify(
+                {
+                    "success": True,
+                    "subscriber": updated,
+                    "status": subscriber_store.status(),
+                }
+            )
+        except ValueError as exc:
+            return jsonify({"success": False, "error": str(exc)}), 400
+        except Exception as exc:
+            return jsonify({"success": False, "error": str(exc)}), 502
+
+    @app.route("/api/subscribers/<subscriber_id>", methods=["DELETE"])
+    def delete_subscriber(subscriber_id: str):
+        try:
+            deleted = subscriber_store.delete_subscriber(subscriber_id)
+            if not deleted:
+                return jsonify({"success": False, "error": "未找到该订阅者。"}), 404
+            return jsonify({"success": True, "status": subscriber_store.status()})
+        except ValueError as exc:
+            return jsonify({"success": False, "error": str(exc)}), 400
+        except Exception as exc:
+            return jsonify({"success": False, "error": str(exc)}), 502
+
+    def _render_unsubscribe_page(title: str, body_html: str, status_code: int = 200):
+        page = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{html.escape(title)} · TL-DR CN</title>
+  <style>
+    body {{ margin:0; font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif; background:#0b0f17; color:#e6edf7; display:grid; place-items:center; min-height:100vh; padding:16px; }}
+    .card {{ width:min(440px,100%); background:#121826; border:1px solid #253149; border-radius:12px; padding:24px; }}
+    h1 {{ margin:0 0 12px; font-size:20px; }}
+    p {{ margin:0 0 16px; color:#93a4be; font-size:14px; line-height:1.6; }}
+    button {{ background:#ef4444; color:#fff; border:none; border-radius:8px; padding:10px 16px; font-size:14px; font-weight:600; cursor:pointer; }}
+    a {{ color:#38bdf8; text-decoration:none; font-size:14px; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>{html.escape(title)}</h1>
+    {body_html}
+  </div>
+</body>
+</html>"""
+        return page, status_code, {"Content-Type": "text/html; charset=utf-8"}
+
+    @app.route("/unsubscribe/<token>", methods=["GET", "POST"])
+    def unsubscribe_by_token(token: str):
+        if request.method == "POST":
+            try:
+                sub = subscriber_store.unsubscribe_by_token(token)
+            except Exception as exc:
+                return _render_unsubscribe_page("退订失败", f"<p>{html.escape(str(exc))}</p>", 502)
+            if not sub:
+                return _render_unsubscribe_page("退订链接无效", "<p>未找到对应的订阅记录，可能已被移除。</p>", 404)
+            return _render_unsubscribe_page(
+                "已退订邮件简报",
+                f"<p>邮箱 <strong>{html.escape(sub['email'])}</strong> 已暂停接收 TL-DR CN 每日简报。</p>",
+            )
+
+        # GET never mutates state (prevents email security link scanners from auto-unsubscribing)
+        try:
+            sub = subscriber_store.get_by_token(token)
+        except Exception as exc:
+            return _render_unsubscribe_page("无法读取订阅信息", f"<p>{html.escape(str(exc))}</p>", 502)
+        if not sub:
+            return _render_unsubscribe_page("退订链接无效", "<p>未找到对应的订阅记录，可能已被移除。</p>", 404)
+        if not sub["active"]:
+            return _render_unsubscribe_page(
+                "已完成退订",
+                f"<p>邮箱 <strong>{html.escape(sub['email'])}</strong> 当前已处于暂停状态。</p>",
+            )
+        return _render_unsubscribe_page(
+            "确认退订 TL-DR CN",
+            f"<p>是否暂停向 <strong>{html.escape(sub['email'])}</strong> 发送每日中文简报？</p>"
+            f'<form method="POST"><button type="submit">确认退订</button></form>',
+        )
+
     return app
 
 
-app = create_app()
-
 if __name__ == "__main__":
-    app.run(host=Config.HOST, port=Config.PORT, debug=Config.DEBUG)
+    create_app().run(host=Config.HOST, port=Config.PORT, debug=Config.DEBUG)

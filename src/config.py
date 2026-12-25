@@ -13,7 +13,7 @@ class Config:
     APP_NAME = "TL-DR CN"
     HOST = os.getenv("HOST", "127.0.0.1")
     PORT = int(os.getenv("PORT", "8000"))
-    DEBUG = os.getenv("FLASK_DEBUG", "true").lower() in ("1", "true", "yes")
+    DEBUG = os.getenv("FLASK_DEBUG", "false").lower() in ("1", "true", "yes")
 
     DB_PATH = str((BASE_DIR / os.getenv("DB_PATH", "data/news_fetch_cn.db")).resolve())
     KEYS_DIR = str((BASE_DIR / os.getenv("KEYS_DIR", "data/keys")).resolve())
@@ -32,15 +32,49 @@ class Config:
 
     DEFAULT_LANG = os.getenv("DEFAULT_LANG", "zh").strip().lower()
     REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "12"))
+    MAX_RESPONSE_BYTES = int(os.getenv("MAX_RESPONSE_BYTES", str(3 * 1024 * 1024)))
+    DIGEST_TIMEZONE = os.getenv("DIGEST_TIMEZONE", "America/Vancouver").strip() or "America/Vancouver"
 
     # Email digest (Gmail SMTP: port 587 STARTTLS with automatic 465 SSL fallback)
     SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
     SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
     SMTP_USE_SSL = os.getenv("SMTP_USE_SSL", "false").lower() in ("1", "true", "yes")
-    SMTP_USER = os.getenv("SMTP_USER", "s314liu@gmail.com").strip()
+    SMTP_USER = os.getenv("SMTP_USER", "").strip()
     SMTP_APP_PASSWORD = re.sub(r"\s+", "", os.getenv("SMTP_APP_PASSWORD", ""))
-    EMAIL_TO = os.getenv("EMAIL_TO", "s314liu@gmail.com").strip()
-    EMAIL_FROM = os.getenv("EMAIL_FROM", "").strip() or SMTP_USER
+    EMAIL_TO = os.getenv("EMAIL_TO", "").strip()
+    EMAIL_FROM = os.getenv("EMAIL_FROM", "").strip()
+
+    # Neon Postgres subscriber store (primary; falls back to local SQLite when DATABASE_URL is unset)
+    DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+    DATABASE_URL_UNPOOLED = os.getenv("DATABASE_URL_UNPOOLED", "").strip()
+    SUBSCRIBERS_TABLE = (
+        os.getenv("SUBSCRIBERS_TABLE", os.getenv("SUPABASE_SUBSCRIBERS_TABLE", "subscribers")).strip()
+        or "subscribers"
+    )
+
+    # Optional legacy Supabase PostgREST fallback (only used if DATABASE_URL is unset)
+    SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+    SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+    SUPABASE_SUBSCRIBERS_TABLE = SUBSCRIBERS_TABLE
+
+    # Optional public base URL for 1-click unsubscribe links in emails (e.g. https://tldr.example.com)
+    APP_PUBLIC_URL = os.getenv("APP_PUBLIC_URL", "").strip().rstrip("/")
+
+    @classmethod
+    def effective_email_from(cls) -> str:
+        return (cls.EMAIL_FROM or cls.SMTP_USER or "").strip()
+
+    @classmethod
+    def postgres_enabled(cls) -> bool:
+        return bool(cls.DATABASE_URL)
+
+    @classmethod
+    def effective_direct_database_url(cls) -> str:
+        return (cls.DATABASE_URL_UNPOOLED or cls.DATABASE_URL or "").strip()
+
+    @classmethod
+    def supabase_enabled(cls) -> bool:
+        return bool(cls.SUPABASE_URL and cls.SUPABASE_SERVICE_KEY)
 
 
 # Curated Chinese tech, AI, cybersecurity, cryptography & crypto news RSS sources
@@ -145,7 +179,7 @@ CHINESE_TECH_FEEDS = [
     },
 ]
 
-# 7 daily themed TL-DR CN email editions (5 CN Tech + 2 Mark Carney, delivered before 9:00 AM PDT)
+# 7 daily themed TL-DR CN email editions (5 CN Tech + 2 Mark Carney, delivered before 9:00 AM America/Vancouver)
 DAILY_EDITIONS = [
     {
         "topic": "ai",
@@ -204,6 +238,8 @@ DAILY_EDITIONS = [
         "gradient": "linear-gradient(135deg,#3b0764,#9f1239)",
     },
 ]
+
+ALL_EDITION_TOPICS = [ed["topic"] for ed in DAILY_EDITIONS]
 
 # Topic metadata and Chinese/English keyword taxonomy for classification
 TOPIC_DEFINITIONS = {

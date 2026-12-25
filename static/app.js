@@ -6,9 +6,13 @@
     source: "all",
     q: "",
     articles: [],
+    subscribers: [],
+    subscribersStatus: null,
     lastDigest: null,
     emailStatus: null,
   };
+
+  let articlesAbortCtrl = null;
 
   const TOPIC_LABELS = {
     ai: "人工智能",
@@ -37,6 +41,7 @@
     statTotal: document.getElementById("statTotal"),
     statSentiment: document.getElementById("statSentiment"),
     statEmail: document.getElementById("statEmail"),
+    statSubscribersCard: document.getElementById("statSubscribersCard"),
     statKeyFp: document.getElementById("statKeyFp"),
     topicTabs: document.getElementById("topicTabs"),
     searchInput: document.getElementById("searchInput"),
@@ -59,6 +64,22 @@
     fetchAndSendEmailBtn: document.getElementById("fetchAndSendEmailBtn"),
     emailFeedback: document.getElementById("emailFeedback"),
     emailPreviewFrame: document.getElementById("emailPreviewFrame"),
+    // Subscribers modal
+    subscribersModal: document.getElementById("subscribersModal"),
+    openSubscribersBtn: document.getElementById("openSubscribersBtn"),
+    closeSubscribersBtn: document.getElementById("closeSubscribersBtn"),
+    closeSubscribersBackdrop: document.getElementById("closeSubscribersBackdrop"),
+    subscribersBackendBadge: document.getElementById("subscribersBackendBadge"),
+    subscribersStatusBox: document.getElementById("subscribersStatusBox"),
+    subscriberForm: document.getElementById("subscriberForm"),
+    subEmailInput: document.getElementById("subEmailInput"),
+    subNameInput: document.getElementById("subNameInput"),
+    subEditionsGrid: document.getElementById("subEditionsGrid"),
+    saveSubscriberBtn: document.getElementById("saveSubscriberBtn"),
+    resetSubscriberBtn: document.getElementById("resetSubscriberBtn"),
+    subscribersFeedback: document.getElementById("subscribersFeedback"),
+    subscribersCountLabel: document.getElementById("subscribersCountLabel"),
+    subscribersList: document.getElementById("subscribersList"),
     // RSA digest modal
     digestModal: document.getElementById("digestModal"),
     openDigestBtn: document.getElementById("openDigestBtn"),
@@ -70,6 +91,25 @@
     verifyResult: document.getElementById("verifyResult"),
     digestOutput: document.getElementById("digestOutput"),
   };
+
+  async function apiJson(url, options = {}) {
+    const headers = {
+      "X-Requested-With": "TL-DR-CN",
+      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...(options.headers || {}),
+    };
+    const res = await fetch(url, { ...options, headers });
+    let data = {};
+    try {
+      data = await res.json();
+    } catch {
+      data = {};
+    }
+    if (!res.ok || data.success === false) {
+      throw new Error(data.error || `请求失败 (${res.status})`);
+    }
+    return data;
+  }
 
   function escapeHtml(str) {
     return String(str || "")
@@ -117,23 +157,45 @@
       : "离线中文摘要引擎";
   }
 
-  function updateEmailStatusBox(emailInfo) {
+  function backendLabel(backend) {
+    if (backend === "neon") return "Neon Postgres";
+    if (backend === "supabase") return "Supabase";
+    return "本地 SQLite";
+  }
+
+  function updateEmailStatusBox(emailInfo, subStatus) {
     state.emailStatus = emailInfo;
-    if (!emailInfo) return;
-    if (emailInfo.default_to) {
+    if (subStatus) state.subscribersStatus = subStatus;
+    const subInfo = state.subscribersStatus;
+
+    if (subInfo && !subInfo.error && subInfo.active_count > 0) {
+      els.statEmail.textContent = `${subInfo.active_count} 位活跃 (${backendLabel(subInfo.backend)})`;
+    } else if (emailInfo && emailInfo.default_to) {
       els.statEmail.textContent = emailInfo.default_to;
-      if (!els.emailToInput.value) els.emailToInput.value = emailInfo.default_to;
+    } else if (subInfo && subInfo.error) {
+      els.statEmail.textContent = "订阅库连接异常";
+    } else {
+      els.statEmail.textContent = "0 位订阅者";
     }
+
+    if (!emailInfo) return;
+    const targetNote =
+      subInfo && subInfo.active_count > 0
+        ? `当前留空收件邮箱将发送给 ${subInfo.active_count} 位活跃订阅者（${backendLabel(subInfo.backend)}）。`
+        : emailInfo.default_to
+          ? `当前订阅库暂无活跃用户，留空时将回退发送至 ${emailInfo.default_to}。`
+          : "当前尚未添加订阅者，请先点击顶部“订阅管理”添加邮箱，或在下方填写测试邮箱。";
+
     if (emailInfo.configured) {
       showFeedback(
         els.smtpStatusBox,
-        `已就绪：将通过 ${emailInfo.smtp_host} (${emailInfo.smtp_user}) 发送中文简报。`,
+        `已就绪：将通过 ${emailInfo.smtp_host} (${emailInfo.smtp_user}) 发送中文简报。${targetNote}`,
         "ok"
       );
     } else {
       showFeedback(
         els.smtpStatusBox,
-        "尚未配置 Gmail 应用专用密码：请复制 .env.example 为 .env，并填写 SMTP_APP_PASSWORD（16位 Gmail 应用密码）。预览功能现在即可使用。",
+        `尚未配置 Gmail 应用专用密码：请复制 .env.example 为 .env，并填写 SMTP_USER 与 SMTP_APP_PASSWORD。${targetNote}`,
         "err"
       );
     }
@@ -151,7 +213,7 @@
       els.articlesContainer.innerHTML = `
         <div class="empty-state">
           <h3>暂无符合条件的资讯</h3>
-          <p class="muted">点击右上角 <strong>⚡ 抓取最新资讯</strong> 即可实时获取中国科技、AI、网络安全与区块链新闻。</p>
+          <p class="muted">点击右上角 <strong>抓取最新资讯</strong> 即可实时获取中国科技、AI、网络安全、区块链与马克·卡尼新政新闻。</p>
         </div>
       `;
       return;
@@ -227,7 +289,7 @@
                   ↻ 重新摘要
                 </button>
                 <button class="icon-btn" data-action="delete" data-id="${a.id}" title="删除">
-                  🗑
+                  删除
                 </button>
               </div>
               ${
@@ -244,10 +306,9 @@
 
   async function loadHealth() {
     try {
-      const res = await fetch("/api/health");
-      const data = await res.json();
+      const data = await apiJson("/api/health");
       updateProviderBadge(data.ai);
-      updateEmailStatusBox(data.email);
+      updateEmailStatusBox(data.email, data.subscribers);
       updateStats(data.stats);
       if (data.rsa_key_fingerprint) {
         els.statKeyFp.textContent = data.rsa_key_fingerprint;
@@ -258,6 +319,11 @@
   }
 
   async function loadArticles() {
+    if (articlesAbortCtrl) {
+      articlesAbortCtrl.abort();
+    }
+    articlesAbortCtrl = new AbortController();
+
     const params = new URLSearchParams();
     if (state.bookmarkedOnly) {
       params.set("bookmarked", "true");
@@ -269,13 +335,15 @@
     if (state.q.trim()) params.set("q", state.q.trim());
 
     try {
-      const res = await fetch(`/api/articles?${params.toString()}`);
-      const data = await res.json();
+      const data = await apiJson(`/api/articles?${params.toString()}`, {
+        signal: articlesAbortCtrl.signal,
+      });
       state.articles = data.articles || [];
       updateStats(data.stats);
       updateProviderBadge(data.ai);
       renderArticles();
     } catch (err) {
+      if (err.name === "AbortError") return;
       showBanner(`加载新闻失败：${err.message}`, "err");
     }
   }
@@ -288,7 +356,7 @@
     showBanner(
       customKeyword
         ? `正在实时抓取中文关键词“${customKeyword}”相关新闻...`
-        : "正在从量子位、36氪、IT之家、Solidot、InfoQ、开源中国、钛媒体与 Google News 中文抓取最新资讯..."
+        : "正在从量子位、36氪、IT之家、Solidot、InfoQ、开源中国、钛媒体与 Google News 抓取最新资讯..."
     );
 
     try {
@@ -298,15 +366,10 @@
         limit_per_feed: 5,
         max_total: 18,
       };
-      const res = await fetch("/api/fetch", {
+      const data = await apiJson("/api/fetch", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || "抓取失败");
-      }
       showBanner(
         `抓取完成：共获取 ${data.total_fetched} 条（新增 ${data.new_added} 条），成功 ${data.sources_ok} 个源` +
           (data.sources_failed ? `（${data.sources_failed} 个源超时或不可用）。` : "。"),
@@ -332,18 +395,13 @@
     els.analyzeFeedback.classList.add("hidden");
 
     try {
-      const res = await fetch("/api/analyze", {
+      const data = await apiJson("/api/analyze", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           input_data: input,
           force: els.analyzeForce.checked,
         }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || "分析失败");
-      }
       const sentZh = SENTIMENT_LABELS[data.article.sentiment] || "中性";
       showFeedback(
         els.analyzeFeedback,
@@ -410,31 +468,63 @@
 
   els.articlesContainer.addEventListener("click", async (e) => {
     const btn = e.target.closest("button[data-action]");
-    if (!btn) return;
+    if (!btn || btn.disabled) return;
     const id = btn.dataset.id;
     const action = btn.dataset.action;
 
     if (action === "bookmark") {
-      await fetch(`/api/articles/${id}/bookmark`, { method: "POST" });
-      await loadArticles();
+      btn.disabled = true;
+      try {
+        await apiJson(`/api/articles/${id}/bookmark`, { method: "POST" });
+        await loadArticles();
+      } catch (err) {
+        showBanner(`更新收藏状态失败：${err.message}`, "err");
+      } finally {
+        btn.disabled = false;
+      }
     } else if (action === "reanalyze") {
       const orig = btn.textContent;
       btn.disabled = true;
-      btn.textContent = "...";
+      btn.textContent = "分析中...";
       try {
-        await fetch(`/api/articles/${id}/reanalyze`, {
+        await apiJson(`/api/articles/${id}/reanalyze`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ scrape_full: true }),
         });
         await loadArticles();
+      } catch (err) {
+        showBanner(`重新生成摘要失败：${err.message}`, "err");
       } finally {
         btn.disabled = false;
         btn.textContent = orig;
       }
     } else if (action === "delete") {
-      await fetch(`/api/articles/${id}`, { method: "DELETE" });
-      await loadArticles();
+      // Two-click confirmation to prevent accidental permanent deletion
+      if (btn.dataset.armed !== "true") {
+        btn.dataset.armed = "true";
+        btn.textContent = "确认删除?";
+        btn.classList.add("danger-confirm");
+        setTimeout(() => {
+          if (btn.isConnected && btn.dataset.armed === "true") {
+            btn.dataset.armed = "false";
+            btn.textContent = "删除";
+            btn.classList.remove("danger-confirm");
+          }
+        }, 3000);
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = "删除中...";
+      try {
+        await apiJson(`/api/articles/${id}`, { method: "DELETE" });
+        await loadArticles();
+      } catch (err) {
+        showBanner(`删除文章失败：${err.message}`, "err");
+        btn.disabled = false;
+        btn.dataset.armed = "false";
+        btn.textContent = "删除";
+        btn.classList.remove("danger-confirm");
+      }
     }
   });
 
@@ -455,17 +545,14 @@
     els.previewEmailBtn.disabled = true;
     els.emailFeedback.classList.add("hidden");
     try {
-      const res = await fetch("/api/email/preview", {
+      const data = await apiJson("/api/email/preview", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           topic: state.topic,
           bookmarked_only: state.bookmarkedOnly,
-          limit: Number(els.emailLimitInput.value) || 10,
+          limit: Math.min(Math.max(Number(els.emailLimitInput.value) || 10, 1), 30),
         }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || "预览失败");
       els.emailPreviewFrame.srcdoc = data.html_body;
       els.emailPreviewFrame.classList.remove("hidden");
       showFeedback(els.emailFeedback, `邮件主题：${data.subject}`, "ok");
@@ -476,65 +563,70 @@
     }
   });
 
-  async function sendEmailDigest(fetchFirst) {
-    const btn = fetchFirst ? els.fetchAndSendEmailBtn : els.sendEmailBtn;
+  els.sendEmailBtn.addEventListener("click", async () => {
+    const btn = els.sendEmailBtn;
     const orig = btn.textContent;
     btn.disabled = true;
-    btn.textContent = fetchFirst ? "抓取并发送中..." : "发送中...";
+    btn.textContent = "发送中...";
     els.emailFeedback.classList.add("hidden");
 
     try {
-      const res = await fetch("/api/email/send", {
+      const data = await apiJson("/api/email/send", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           to_email: els.emailToInput.value.trim(),
           topic: state.topic,
           bookmarked_only: state.bookmarkedOnly,
-          limit: Number(els.emailLimitInput.value) || 10,
-          fetch_first: fetchFirst,
+          limit: Math.min(Math.max(Number(els.emailLimitInput.value) || 10, 1), 30),
+          fetch_first: false,
         }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || "发送失败");
+      const recipsText =
+        data.recipients_count && data.recipients_count > 1
+          ? `${data.recipients_count} 位订阅者`
+          : data.to;
       showFeedback(
         els.emailFeedback,
-        `发送成功！已将 ${data.count} 条中文科技简报发送至 ${data.to}（主题：${data.subject}）。`,
+        `发送成功！已将 ${data.count} 条中文简报发送至 ${recipsText}（主题：${data.subject}）。`,
         "ok"
       );
-      if (fetchFirst) await loadArticles();
     } catch (err) {
       showFeedback(els.emailFeedback, err.message, "err");
     } finally {
       btn.disabled = false;
       btn.textContent = orig;
     }
-  }
+  });
 
-  els.sendEmailBtn.addEventListener("click", () => sendEmailDigest(false));
   els.fetchAndSendEmailBtn.addEventListener("click", async () => {
     const btn = els.fetchAndSendEmailBtn;
     const orig = btn.textContent;
+    const rawLimit = Number(els.emailLimitInput.value) || 5;
+    const perEdition = Math.min(Math.max(rawLimit, 1), 10);
+    const clampedNote = rawLimit > 10 ? "（7 封专刊模式已自动限制为每封 10 篇）" : "";
+
     btn.disabled = true;
     btn.textContent = "抓取并发送 7 封专刊中...";
     els.emailFeedback.classList.add("hidden");
 
     try {
-      const res = await fetch("/api/email/send-daily", {
+      const data = await apiJson("/api/email/send-daily", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           to_email: els.emailToInput.value.trim(),
-          per_edition: Math.min(Math.max(Number(els.emailLimitInput.value) || 5, 1), 10),
+          per_edition: perEdition,
           fetch_first: true,
         }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || "批量发送失败");
+      const failNote = data.deliveries_failed ? `，失败 ${data.deliveries_failed} 封` : "";
+      const targetSummary =
+        data.recipients_count && data.recipients_count > 1
+          ? `${data.recipients_count} 位订阅者（共投递 ${data.deliveries_sent} 封）`
+          : data.to;
       showFeedback(
         els.emailFeedback,
-        `已成功发送 ${data.editions_sent}/${data.total_editions} 封主题专刊（共 ${data.total_articles} 篇文章）至 ${data.to}！`,
-        "ok"
+        `已发送 ${data.editions_sent}/${data.total_editions} 个主题专刊${failNote}（共 ${data.total_articles} 篇文章）至 ${targetSummary}${clampedNote}`,
+        data.editions_failed || data.deliveries_failed ? "err" : "ok"
       );
       await loadArticles();
     } catch (err) {
@@ -542,6 +634,248 @@
     } finally {
       btn.disabled = false;
       btn.textContent = orig;
+    }
+  });
+
+  // Subscribers Modal (Supabase / SQLite)
+  function closeSubscribersModal() {
+    els.subscribersModal.classList.add("hidden");
+  }
+
+  function getSelectedEditionCheckboxes() {
+    return Array.from(els.subEditionsGrid.querySelectorAll('input[name="subEdition"]:checked')).map(
+      (el) => el.value
+    );
+  }
+
+  function setSelectedEditionCheckboxes(editions) {
+    const set = new Set(editions || []);
+    els.subEditionsGrid.querySelectorAll('input[name="subEdition"]').forEach((el) => {
+      el.checked = set.has(el.value);
+    });
+  }
+
+  function resetSubscriberForm() {
+    els.subEmailInput.value = "";
+    els.subNameInput.value = "";
+    els.subEditionsGrid.querySelectorAll('input[name="subEdition"]').forEach((el) => {
+      el.checked = true;
+    });
+    els.saveSubscriberBtn.textContent = "保存订阅";
+  }
+
+  function renderSubscribersList() {
+    const subs = state.subscribers || [];
+    const activeCount = subs.filter((s) => s.active).length;
+    els.subscribersCountLabel.textContent = `${activeCount} 位活跃 / 共 ${subs.length} 位`;
+
+    if (!subs.length) {
+      els.subscribersList.innerHTML =
+        '<p class="muted">暂无订阅者。在上方输入邮箱并选择专刊即可添加，GitHub Actions 每日发送时会自动读取。</p>';
+      return;
+    }
+
+    els.subscribersList.innerHTML = subs
+      .map((s) => {
+        const chips = (s.editions || [])
+          .map((t) => `<span class="topic-tag">${escapeHtml(TOPIC_LABELS[t] || t)}</span>`)
+          .join("");
+        const statusCls = s.active ? "positive" : "neutral";
+        const statusLabel = s.active ? "活跃" : "已暂停";
+        const namePart = s.name ? `<span class="sub-name">${escapeHtml(s.name)}</span>` : "";
+
+        return `
+          <div class="sub-item ${s.active ? "" : "sub-item-paused"}" data-id="${escapeHtml(s.id)}">
+            <div class="sub-item-main">
+              <div class="sub-item-head">
+                <strong class="sub-email">${escapeHtml(s.email)}</strong>
+                ${namePart}
+                <span class="sent-pill ${statusCls}">${statusLabel}</span>
+              </div>
+              <div class="tags-row">${chips}</div>
+            </div>
+            <div class="sub-item-actions">
+              <button type="button" class="icon-btn" data-sub-action="edit" data-id="${escapeHtml(s.id)}">编辑</button>
+              <button type="button" class="icon-btn" data-sub-action="toggle" data-id="${escapeHtml(s.id)}" data-active="${s.active ? "1" : "0"}">
+                ${s.active ? "暂停" : "启用"}
+              </button>
+              <button type="button" class="icon-btn" data-sub-action="delete" data-id="${escapeHtml(s.id)}">移除</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  async function loadSubscribers() {
+    els.subscribersList.innerHTML = '<p class="muted">正在加载订阅列表...</p>';
+    try {
+      const data = await apiJson("/api/subscribers");
+      state.subscribers = data.subscribers || [];
+      const isRemote = data.backend === "neon" || data.backend === "supabase";
+      const label = backendLabel(data.backend);
+      els.subscribersBackendBadge.textContent = label;
+      els.subscribersBackendBadge.classList.toggle("supabase", isRemote);
+      showFeedback(
+        els.subscribersStatusBox,
+        isRemote
+          ? `已连接 ${label} 订阅表：在此添加或修改的邮箱会实时同步给 GitHub Actions 每日定时发送。`
+          : "当前为本地 SQLite 回退模式：若要让 GitHub Actions 每日自动读取此订阅列表，请在 .env 和 GitHub Secrets 中配置 Neon DATABASE_URL。",
+        isRemote ? "ok" : "err"
+      );
+      renderSubscribersList();
+      updateEmailStatusBox(state.emailStatus, {
+        backend: data.backend,
+        remote_configured: data.remote_configured,
+        neon_configured: data.neon_configured,
+        supabase_configured: data.supabase_configured,
+        active_count: data.active_count,
+        total_count: data.total_count,
+        error: null,
+      });
+    } catch (err) {
+      els.subscribersBackendBadge.textContent = "连接异常";
+      els.subscribersBackendBadge.classList.remove("supabase");
+      showFeedback(els.subscribersStatusBox, `读取订阅列表失败：${err.message}`, "err");
+      els.subscribersList.innerHTML = '<p class="muted">无法加载订阅列表，请检查数据库配置。</p>';
+    }
+  }
+
+  function openSubscribersModal() {
+    els.subscribersModal.classList.remove("hidden");
+    els.subscribersFeedback.classList.add("hidden");
+    loadSubscribers();
+  }
+
+  els.openSubscribersBtn.addEventListener("click", openSubscribersModal);
+  els.statSubscribersCard.addEventListener("click", openSubscribersModal);
+  els.statSubscribersCard.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      openSubscribersModal();
+    }
+  });
+  els.closeSubscribersBtn.addEventListener("click", closeSubscribersModal);
+  els.closeSubscribersBackdrop.addEventListener("click", closeSubscribersModal);
+  els.resetSubscriberBtn.addEventListener("click", () => {
+    resetSubscriberForm();
+    els.subscribersFeedback.classList.add("hidden");
+  });
+
+  els.subscribersModal.addEventListener("click", (e) => {
+    const presetBtn = e.target.closest("button[data-preset]");
+    if (!presetBtn) return;
+    const preset = presetBtn.dataset.preset;
+    els.subEditionsGrid.querySelectorAll('input[name="subEdition"]').forEach((el) => {
+      if (preset === "all") el.checked = true;
+      else el.checked = el.dataset.group === preset;
+    });
+  });
+
+  els.subscriberForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const email = els.subEmailInput.value.trim();
+    const name = els.subNameInput.value.trim();
+    const editions = getSelectedEditionCheckboxes();
+
+    if (!email) {
+      showFeedback(els.subscribersFeedback, "请输入订阅邮箱地址。", "err");
+      return;
+    }
+    if (!editions.length) {
+      showFeedback(els.subscribersFeedback, "请至少勾选 1 个订阅专刊。", "err");
+      return;
+    }
+
+    const orig = els.saveSubscriberBtn.textContent;
+    els.saveSubscriberBtn.disabled = true;
+    els.saveSubscriberBtn.textContent = "保存中...";
+    els.subscribersFeedback.classList.add("hidden");
+
+    try {
+      const data = await apiJson("/api/subscribers", {
+        method: "POST",
+        body: JSON.stringify({ email, name, editions, active: true }),
+      });
+      showFeedback(
+        els.subscribersFeedback,
+        data.created
+          ? `已新增订阅者 ${data.subscriber.email}（${data.subscriber.editions.length} 刊）。`
+          : `已更新订阅者 ${data.subscriber.email} 的专刊设置（${data.subscriber.editions.length} 刊）。`,
+        "ok"
+      );
+      resetSubscriberForm();
+      await loadSubscribers();
+    } catch (err) {
+      showFeedback(els.subscribersFeedback, err.message, "err");
+    } finally {
+      els.saveSubscriberBtn.disabled = false;
+      els.saveSubscriberBtn.textContent = orig;
+    }
+  });
+
+  els.subscribersList.addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-sub-action]");
+    if (!btn || btn.disabled) return;
+    const id = btn.dataset.id;
+    const action = btn.dataset.subAction;
+
+    if (action === "edit") {
+      const target = state.subscribers.find((s) => s.id === id);
+      if (!target) return;
+      els.subEmailInput.value = target.email;
+      els.subNameInput.value = target.name || "";
+      setSelectedEditionCheckboxes(target.editions);
+      els.saveSubscriberBtn.textContent = "更新订阅";
+      els.subEmailInput.focus();
+      showFeedback(els.subscribersFeedback, `正在编辑 ${target.email}，修改勾选后点击“更新订阅”。`, "ok");
+      return;
+    }
+
+    if (action === "toggle") {
+      const nextActive = btn.dataset.active !== "1";
+      btn.disabled = true;
+      try {
+        await apiJson(`/api/subscribers/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ active: nextActive }),
+        });
+        showFeedback(els.subscribersFeedback, nextActive ? "已重新启用该订阅者。" : "已暂停该订阅者。", "ok");
+        await loadSubscribers();
+      } catch (err) {
+        showFeedback(els.subscribersFeedback, err.message, "err");
+        btn.disabled = false;
+      }
+      return;
+    }
+
+    if (action === "delete") {
+      if (btn.dataset.armed !== "true") {
+        btn.dataset.armed = "true";
+        btn.textContent = "确认移除?";
+        btn.classList.add("danger-confirm");
+        setTimeout(() => {
+          if (btn.isConnected && btn.dataset.armed === "true") {
+            btn.dataset.armed = "false";
+            btn.textContent = "移除";
+            btn.classList.remove("danger-confirm");
+          }
+        }, 3000);
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = "移除中...";
+      try {
+        await apiJson(`/api/subscribers/${encodeURIComponent(id)}`, { method: "DELETE" });
+        showFeedback(els.subscribersFeedback, "已移除该订阅者。", "ok");
+        await loadSubscribers();
+      } catch (err) {
+        showFeedback(els.subscribersFeedback, err.message, "err");
+        btn.disabled = false;
+        btn.dataset.armed = "false";
+        btn.textContent = "移除";
+        btn.classList.remove("danger-confirm");
+      }
     }
   });
 
@@ -561,16 +895,14 @@
     els.generateDigestBtn.disabled = true;
     els.verifyResult.classList.add("hidden");
     try {
-      const res = await fetch("/api/digest/sign", {
+      const data = await apiJson("/api/digest/sign", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           topic: state.topic,
           bookmarked_only: state.bookmarkedOnly,
           limit: 10,
         }),
       });
-      const data = await res.json();
       state.lastDigest = data;
       els.digestOutput.textContent = JSON.stringify(data, null, 2);
       els.verifyDigestBtn.disabled = false;
@@ -584,23 +916,40 @@
 
   els.verifyDigestBtn.addEventListener("click", async () => {
     if (!state.lastDigest) return;
-    const res = await fetch("/api/digest/verify", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        digest: state.lastDigest.digest,
-        signature_b64: state.lastDigest.signature_b64,
-        public_key_pem: state.lastDigest.public_key_pem,
-      }),
-    });
-    const data = await res.json();
-    showFeedback(els.verifyResult, data.message, data.valid ? "ok" : "err");
+    els.verifyDigestBtn.disabled = true;
+    try {
+      const data = await apiJson("/api/digest/verify", {
+        method: "POST",
+        body: JSON.stringify({
+          digest: state.lastDigest.digest,
+          signature_b64: state.lastDigest.signature_b64,
+          public_key_pem: state.lastDigest.public_key_pem,
+        }),
+      });
+      showFeedback(els.verifyResult, data.message, data.valid ? "ok" : "err");
+    } catch (err) {
+      showFeedback(els.verifyResult, `校验失败：${err.message}`, "err");
+    } finally {
+      els.verifyDigestBtn.disabled = false;
+    }
   });
 
   els.copyDigestBtn.addEventListener("click", async () => {
     if (!state.lastDigest) return;
-    await navigator.clipboard.writeText(JSON.stringify(state.lastDigest, null, 2));
-    showFeedback(els.verifyResult, "已复制带 RSA 签名的 JSON 简报。", "ok");
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(state.lastDigest, null, 2));
+      showFeedback(els.verifyResult, "已复制带 RSA 签名的 JSON 简报。", "ok");
+    } catch (err) {
+      showFeedback(els.verifyResult, `复制失败（浏览器剪贴板权限受限）：${err.message}`, "err");
+    }
+  });
+
+  // Escape key dismisses active modal
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (!els.emailModal.classList.contains("hidden")) closeEmailModal();
+    if (!els.subscribersModal.classList.contains("hidden")) closeSubscribersModal();
+    if (!els.digestModal.classList.contains("hidden")) closeDigestModal();
   });
 
   // Init

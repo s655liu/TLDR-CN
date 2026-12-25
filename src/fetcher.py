@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import re
+import threading
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote_plus
 
@@ -11,15 +12,19 @@ import feedparser
 import requests
 
 from src.config import CHINESE_TECH_FEEDS, Config, TOPIC_DEFINITIONS
-from src.scraper import DEFAULT_HEADERS, clean_html_text
+from src.scraper import DEFAULT_HEADERS, clean_html_text, safe_http_get
 
 
-def _keyword_matches(keyword: str, text_lower: str) -> bool:
+def keyword_matches(keyword: str, text_lower: str) -> bool:
     """Use word-boundary matching for ASCII keywords and substring matching for CJK."""
     kw = keyword.lower()
     if kw.isascii():
         return re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", text_lower) is not None
     return kw in text_lower
+
+
+# Backward-compatible alias
+_keyword_matches = keyword_matches
 
 
 def _parse_published(entry: Any) -> str:
@@ -46,19 +51,42 @@ def _parse_published(entry: Any) -> str:
 
 
 CARNEY_TOPICS = {"carney_economy", "carney_policy"}
+_CARNEY_CONTEXT_KEYWORDS = (
+    "canada", "canadian", "ottawa", "prime minister", "liberal", "parliament",
+    "tariff", "tariffs", "budget", "bank of canada", "cabinet", "arctic",
+    "加拿大", "总理", "渥太华", "自由党", "关税", "预算", "新政", "议会",
+)
 
 
-def _is_carney_article(title_lower: str, haystack_lower: str, feed_focus: Optional[List[str]] = None) -> bool:
+def is_carney_article(
+    title_lower: str,
+    haystack_lower: str,
+    feed_focus: Optional[List[str]] = None,
+) -> bool:
+    """Detect Mark Carney articles while avoiding false positives on unrelated names."""
     if feed_focus and any(t in CARNEY_TOPICS for t in feed_focus):
         return True
-    return _keyword_matches("carney", haystack_lower) or ("卡尼" in haystack_lower)
+    if (
+        keyword_matches("mark carney", haystack_lower)
+        or "马克·卡尼" in haystack_lower
+        or "马克卡尼" in haystack_lower
+    ):
+        return True
+    has_surname = keyword_matches("carney", haystack_lower) or ("卡尼" in haystack_lower)
+    if not has_surname:
+        return False
+    return any(keyword_matches(ctx, haystack_lower) for ctx in _CARNEY_CONTEXT_KEYWORDS)
+
+
+# Backward-compatible alias
+_is_carney_article = is_carney_article
 
 
 def classify_topics(title: str, content: str, feed_focus: Optional[List[str]] = None) -> List[str]:
     """Classify a Chinese/English tech or Mark Carney article into topic buckets."""
     title_lower = title.lower()
     haystack = f"{title}\n{content}".lower()
-    is_carney = _is_carney_article(title_lower, haystack, feed_focus)
+    is_carney = is_carney_article(title_lower, haystack, feed_focus)
     scores: Dict[str, int] = {}
 
     if is_carney:
@@ -69,8 +97,8 @@ def classify_topics(title: str, content: str, feed_focus: Optional[List[str]] = 
             for kw in TOPIC_DEFINITIONS[topic_key]["keywords"]:
                 if kw.lower() in generic_name_kws:
                     continue
-                if _keyword_matches(kw, haystack):
-                    hits += 2 if _keyword_matches(kw, title_lower) else 1
+                if keyword_matches(kw, haystack):
+                    hits += 2 if keyword_matches(kw, title_lower) else 1
             if hits > 0:
                 scores[topic_key] = hits
         if scores:
@@ -87,9 +115,9 @@ def classify_topics(title: str, content: str, feed_focus: Optional[List[str]] = 
             continue
         hits = 0
         for kw in meta["keywords"]:
-            if _keyword_matches(kw, haystack):
+            if keyword_matches(kw, haystack):
                 # Title match carries extra weight
-                hits += 2 if _keyword_matches(kw, title_lower) else 1
+                hits += 2 if keyword_matches(kw, title_lower) else 1
         if hits > 0:
             scores[topic_key] = hits
 
@@ -103,8 +131,12 @@ def classify_topics(title: str, content: str, feed_focus: Optional[List[str]] = 
     return ["tech"]
 
 
-def _fetch_single_feed(feed_cfg: Dict[str, Any], limit_per_feed: int = 8) -> Dict[str, Any]:
-    """Fetch and parse a single RSS feed with timeout and graceful error handling."""
+def _fetch_single_feed(
+    feed_cfg: Dict[str, Any],
+    limit_per_feed: int = 8,
+    session: Optional[requests.Session] = None,
+) -> Dict[str, Any]:
+    """Fetch and parse a single RSS feed with timeout, size cap, and graceful error handling."""
     result: Dict[str, Any] = {
         "source_id": feed_cfg["id"],
         "source_name": feed_cfg["name"],
@@ -113,13 +145,14 @@ def _fetch_single_feed(feed_cfg: Dict[str, Any], limit_per_feed: int = 8) -> Dic
         "error": None,
     }
     try:
-        resp = requests.get(
+        _, raw_bytes, _ = safe_http_get(
             feed_cfg["url"],
-            headers=DEFAULT_HEADERS,
             timeout=Config.REQUEST_TIMEOUT,
+            max_bytes=Config.MAX_RESPONSE_BYTES,
+            headers=DEFAULT_HEADERS,
+            session=session,
         )
-        resp.raise_for_status()
-        parsed = feedparser.parse(resp.content)
+        parsed = feedparser.parse(raw_bytes)
         entries = parsed.entries[:limit_per_feed]
 
         for entry in entries:
@@ -196,52 +229,86 @@ def fetch_chinese_tech_news(
     sources_ok = 0
     sources_failed = 0
 
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(feeds)))) as pool:
-        futures = {pool.submit(_fetch_single_feed, f, limit_per_feed): f for f in feeds}
-        for fut in as_completed(futures):
-            res = fut.result()
-            sources_report.append(
-                {
-                    "source_id": res["source_id"],
-                    "source_name": res["source_name"],
-                    "ok": res["ok"],
-                    "fetched": len(res["items"]),
-                    "error": res["error"],
-                }
-            )
-            if res["ok"]:
-                sources_ok += 1
-            else:
-                sources_failed += 1
+    if not feeds:
+        return {
+            "items": [],
+            "sources_ok": 0,
+            "sources_failed": 0,
+            "sources_report": [],
+        }
 
-            bucket: List[Dict[str, Any]] = []
-            for item in res["items"]:
-                if topic and topic != "all" and not custom_keyword:
-                    if topic not in item["topics"]:
-                        continue
-                norm_title = item["title_zh"].strip().lower()
-                if item["url"] in seen_urls or norm_title in seen_titles:
+    ordered_results: Dict[int, Dict[str, Any]] = {}
+    thread_local = threading.local()
+    created_sessions: List[requests.Session] = []
+    sessions_lock = threading.Lock()
+
+    def _run_feed(feed_cfg: Dict[str, Any]) -> Dict[str, Any]:
+        sess = getattr(thread_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(DEFAULT_HEADERS)
+            thread_local.session = sess
+            with sessions_lock:
+                created_sessions.append(sess)
+        return _fetch_single_feed(feed_cfg, limit_per_feed, sess)
+
+    try:
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(feeds)))) as pool:
+            futures = {pool.submit(_run_feed, f): idx for idx, f in enumerate(feeds)}
+            for fut in as_completed(futures):
+                ordered_results[futures[fut]] = fut.result()
+    finally:
+        for sess in created_sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
+
+    # Process results in deterministic feed order
+    for idx in range(len(feeds)):
+        res = ordered_results[idx]
+        sources_report.append(
+            {
+                "source_id": res["source_id"],
+                "source_name": res["source_name"],
+                "ok": res["ok"],
+                "fetched": len(res["items"]),
+                "error": res["error"],
+            }
+        )
+        if res["ok"]:
+            sources_ok += 1
+        else:
+            sources_failed += 1
+
+        bucket: List[Dict[str, Any]] = []
+        for item in res["items"]:
+            if topic and topic != "all" and not custom_keyword:
+                if topic not in item["topics"]:
                     continue
-                seen_urls.add(item["url"])
-                seen_titles.add(norm_title)
-                bucket.append(item)
-            if bucket:
-                bucket.sort(key=lambda x: x.get("published_at", ""), reverse=True)
-                per_source_buckets.append(bucket)
+            norm_title = item["title_zh"].strip().lower()
+            if item["url"] in seen_urls or norm_title in seen_titles:
+                continue
+            seen_urls.add(item["url"])
+            seen_titles.add(norm_title)
+            bucket.append(item)
+        if bucket:
+            bucket.sort(key=lambda x: x.get("published_at", ""), reverse=True)
+            per_source_buckets.append(bucket)
 
     # Round-robin across sources so no single high-frequency feed crowds out other topics/editions
-    idx = 0
+    round_idx = 0
     while len(items) < max_total:
         added_this_round = False
         for bucket in per_source_buckets:
-            if idx < len(bucket):
-                items.append(bucket[idx])
+            if round_idx < len(bucket):
+                items.append(bucket[round_idx])
                 added_this_round = True
                 if len(items) >= max_total:
                     break
         if not added_this_round:
             break
-        idx += 1
+        round_idx += 1
 
     items.sort(key=lambda x: x.get("published_at", ""), reverse=True)
 

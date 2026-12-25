@@ -1,14 +1,15 @@
-name: TL-DR CN Daily 7-Email Digest (Before 9 AM PDT)
+name: TL-DR CN Daily 7-Email Digest (Before 9 AM Vancouver)
 
 on:
   schedule:
-    # 15:15 UTC = 8:15 AM PDT (UTC-7)
-    # Off-peak minute avoids GitHub cron congestion and delivers all 7 emails (5 CN Tech + 2 Mark Carney) before 9:00 AM PDT.
-    - cron: "15 15 * * *"
+    # 12:17 UTC = 4:17 AM PST / 5:17 AM PDT (America/Vancouver)
+    # Runs during an off-peak UTC window so even with GitHub Actions cron delays,
+    # all 7 emails (5 CN Tech + 2 Mark Carney) land comfortably before 9:00 AM Vancouver time year-round.
+    - cron: "17 12 * * *"
   workflow_dispatch:
     inputs:
       per_edition:
-        description: "Articles per themed email (default: 5)"
+        description: "Articles per themed email (1-10, default: 5)"
         required: false
         default: "5"
       dry_run:
@@ -34,24 +35,38 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Restore article history database
+        uses: actions/cache@v4
+        with:
+          path: data/news_fetch_cn.db
+          key: tldr-cn-db-${{ github.run_id }}
+          restore-keys: |
+            tldr-cn-db-
+
       - name: Fetch news and send 7 themed TL-DR CN emails (5 CN Tech + 2 Mark Carney)
         env:
           SMTP_HOST: ${{ secrets.SMTP_HOST || 'smtp.gmail.com' }}
           SMTP_PORT: ${{ secrets.SMTP_PORT || '587' }}
           SMTP_USE_SSL: "false"
-          SMTP_USER: ${{ secrets.SMTP_USER || 's314liu@gmail.com' }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
-          EMAIL_TO: ${{ secrets.EMAIL_TO || 's314liu@gmail.com' }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO || secrets.SMTP_USER }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_UNPOOLED: ${{ secrets.DATABASE_URL_UNPOOLED }}
+          SUBSCRIBERS_TABLE: ${{ secrets.SUBSCRIBERS_TABLE || 'subscribers' }}
+          APP_PUBLIC_URL: ${{ secrets.APP_PUBLIC_URL }}
           AI_PROVIDER: ${{ secrets.AI_PROVIDER || 'auto' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || 'gemini-2.5-flash' }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL || 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1' }}
-          OPENAI_MODEL: ${{ secrets.OPENAI_MODEL || 'deepseek-v4.1-flash-1214,qwen4-35b-a3b,glm-5.4,qwen4-max,kimi-k3.1-pro' }}
+          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL || 'https://api.openai.com/v1' }}
+          OPENAI_MODEL: ${{ secrets.OPENAI_MODEL || 'gpt-4o-mini' }}
           DEFAULT_LANG: "zh"
+          DIGEST_TIMEZONE: "America/Vancouver"
+          PER_ED: ${{ inputs.per_edition || '5' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: |
-          PER_ED="${{ github.event.inputs.per_edition || '5' }}"
-          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
             python send_digest.py --per-edition "$PER_ED" --dry-run
           else
             python send_digest.py --per-edition "$PER_ED"

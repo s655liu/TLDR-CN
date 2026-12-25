@@ -23,14 +23,17 @@
           <span id="providerLabel">检测引擎中...</span>
         </div>
 
+        <button class="btn btn-secondary" id="openSubscribersBtn" title="管理 Neon Postgres / 本地邮件订阅列表">
+          订阅管理
+        </button>
         <button class="btn btn-secondary" id="openEmailBtn" title="发送中文科技新闻邮件简报">
-          📧 发送邮件简报
+          发送邮件简报
         </button>
         <button class="btn btn-ghost" id="openDigestBtn" title="导出 RSA-2048 签名简报">
-          🔐 RSA 签名
+          RSA 签名
         </button>
         <button class="btn btn-primary" id="fetchNowBtn">
-          ⚡ 抓取最新资讯
+          抓取最新资讯
         </button>
       </div>
     </div>
@@ -72,9 +75,9 @@
         <span class="stat-label">积极 / 中性 / 警示</span>
         <strong class="stat-value stat-sent" id="statSentiment">0 / 0 / 0</strong>
       </div>
-      <div class="stat-card">
-        <span class="stat-label">收件邮箱</span>
-        <strong class="stat-value stat-email" id="statEmail">{{ default_email }}</strong>
+      <div class="stat-card stat-card-action" id="statSubscribersCard" role="button" tabindex="0" title="点击管理订阅列表">
+        <span class="stat-label">邮件订阅者</span>
+        <strong class="stat-value stat-email" id="statEmail">{{ default_email or '加载中...' }}</strong>
       </div>
       <div class="stat-card">
         <span class="stat-label">RSA 密钥指纹</span>
@@ -135,11 +138,11 @@
   </main>
 
   <!-- 发送邮件简报弹窗 -->
-  <div id="emailModal" class="modal hidden" role="dialog" aria-modal="true">
+  <div id="emailModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="emailModalTitle">
     <div class="modal-backdrop" id="closeEmailBackdrop"></div>
     <div class="modal-content modal-wide">
       <div class="modal-header">
-        <h3>📧 发送 TL-DR CN 邮件简报</h3>
+        <h3 id="emailModalTitle">发送 TL-DR CN 邮件简报</h3>
         <button class="icon-btn" id="closeEmailBtn" aria-label="关闭">✕</button>
       </div>
 
@@ -147,32 +150,128 @@
 
       <div class="email-form-grid">
         <label class="field-group">
-          <span>收件邮箱</span>
-          <input type="email" id="emailToInput" class="input-control" value="{{ default_email }}" />
+          <span>指定测试邮箱（留空则发给全部活跃订阅者）</span>
+          <input
+            type="email"
+            id="emailToInput"
+            class="input-control"
+            value=""
+            placeholder="留空发送给订阅库用户，或输入单个测试邮箱"
+          />
         </label>
         <label class="field-group">
-          <span>每封条数</span>
+          <span>每封条数（单封≤30 / 7封专刊≤10）</span>
           <input type="number" id="emailLimitInput" class="input-control" value="5" min="1" max="30" />
         </label>
       </div>
 
       <div class="modal-actions">
-        <button class="btn btn-secondary" id="previewEmailBtn">👁 预览当前邮件</button>
-        <button class="btn btn-primary" id="sendEmailBtn">📨 发送单封当前列表</button>
-        <button class="btn btn-accent" id="fetchAndSendEmailBtn">📬 抓取并发送全部 7 封主题专刊</button>
+        <button class="btn btn-secondary" id="previewEmailBtn">预览当前邮件</button>
+        <button class="btn btn-primary" id="sendEmailBtn">发送单封当前列表</button>
+        <button class="btn btn-accent" id="fetchAndSendEmailBtn">抓取并发送全部 7 封主题专刊</button>
       </div>
 
       <div id="emailFeedback" class="feedback hidden"></div>
-      <iframe id="emailPreviewFrame" class="email-preview hidden" title="邮件预览"></iframe>
+      <iframe
+        id="emailPreviewFrame"
+        class="email-preview hidden"
+        title="邮件预览"
+        sandbox="allow-popups"
+      ></iframe>
+    </div>
+  </div>
+
+  <!-- 邮件订阅管理弹窗 (Neon Postgres / SQLite) -->
+  <div id="subscribersModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="subscribersModalTitle">
+    <div class="modal-backdrop" id="closeSubscribersBackdrop"></div>
+    <div class="modal-content modal-wide">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <h3 id="subscribersModalTitle">邮件订阅管理</h3>
+          <span class="backend-badge" id="subscribersBackendBadge">检测中</span>
+        </div>
+        <button class="icon-btn" id="closeSubscribersBtn" aria-label="关闭">✕</button>
+      </div>
+
+      <div id="subscribersStatusBox" class="feedback">正在连接订阅数据库...</div>
+
+      <form id="subscriberForm" class="sub-form" novalidate>
+        <div class="sub-form-row">
+          <label class="field-group">
+            <span>订阅邮箱</span>
+            <input
+              type="email"
+              id="subEmailInput"
+              class="input-control"
+              placeholder="reader@example.com"
+              required
+            />
+          </label>
+          <label class="field-group">
+            <span>备注 / 姓名（可选）</span>
+            <input
+              type="text"
+              id="subNameInput"
+              class="input-control"
+              placeholder="例如：张三"
+              maxlength="80"
+            />
+          </label>
+        </div>
+
+        <div class="editions-picker-header">
+          <span class="field-label-inline">选择接收的每日专刊</span>
+          <div class="editions-quick-actions">
+            <button type="button" class="btn btn-ghost btn-sm" data-preset="all">全选 7 刊</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-preset="tech">仅中国科技 (5)</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-preset="carney">仅卡尼新政 (2)</button>
+          </div>
+        </div>
+
+        <div class="editions-grid" id="subEditionsGrid">
+          {% for ed in editions %}
+          <label class="edition-option">
+            <input
+              type="checkbox"
+              name="subEdition"
+              value="{{ ed.topic }}"
+              data-group="{{ ed.group }}"
+              checked
+            />
+            <span class="edition-option-body">
+              <strong>{{ ed.name_zh }}</strong>
+              <small>{{ ed.subtitle }}</small>
+            </span>
+          </label>
+          {% endfor %}
+        </div>
+
+        <div class="modal-actions">
+          <button type="submit" class="btn btn-primary" id="saveSubscriberBtn">保存订阅</button>
+          <button type="button" class="btn btn-ghost" id="resetSubscriberBtn">重置表单</button>
+        </div>
+      </form>
+
+      <div id="subscribersFeedback" class="feedback hidden"></div>
+
+      <div class="sub-list-section">
+        <div class="sub-list-header">
+          <strong>当前订阅列表</strong>
+          <span class="muted" id="subscribersCountLabel">0 位订阅者</span>
+        </div>
+        <div id="subscribersList" class="sub-list">
+          <p class="muted">加载中...</p>
+        </div>
+      </div>
     </div>
   </div>
 
   <!-- RSA 签名弹窗 -->
-  <div id="digestModal" class="modal hidden" role="dialog" aria-modal="true">
+  <div id="digestModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="digestModalTitle">
     <div class="modal-backdrop" id="closeDigestBackdrop"></div>
     <div class="modal-content">
       <div class="modal-header">
-        <h3>🔐 RSA-2048 签名简报</h3>
+        <h3 id="digestModalTitle">RSA-2048 签名简报</h3>
         <button class="icon-btn" id="closeDigestBtn" aria-label="关闭">✕</button>
       </div>
       <p class="muted">

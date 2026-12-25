@@ -1,10 +1,11 @@
-"""Zero-setup SQLite persistence layer (inspired by TL-DR's versioned cache)."""
+"""Zero-setup SQLite persistence layer with WAL concurrency and sent-tracking."""
 
 import json
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from src.config import Config
@@ -14,26 +15,60 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 class NewsDB:
     def __init__(self, db_path: Optional[str] = None):
         self.db_path = db_path or Config.DB_PATH
-        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        self._mem_conn: Optional[sqlite3.Connection] = None
+        self._mem_lock = threading.Lock()
+        if self.db_path == ":memory:":
+            self._mem_conn = sqlite3.connect(":memory:", check_same_thread=False)
+            self._mem_conn.row_factory = sqlite3.Row
+            self._mem_conn.execute("PRAGMA foreign_keys=ON;")
+        else:
+            parent = os.path.dirname(self.db_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
         self.init_schema()
+
+    def close(self) -> None:
+        if self._mem_conn is not None:
+            with self._mem_lock:
+                self._mem_conn.close()
+                self._mem_conn = None
 
     @contextmanager
     def connect(self):
-        conn = sqlite3.connect(self.db_path)
+        if self._mem_conn is not None:
+            with self._mem_lock:
+                try:
+                    yield self._mem_conn
+                    self._mem_conn.commit()
+                except Exception:
+                    self._mem_conn.rollback()
+                    raise
+            return
+
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA foreign_keys=ON;")
         try:
             yield conn
             conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
     def init_schema(self) -> None:
         with self.connect() as conn:
+            if self.db_path != ":memory:":
+                conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS articles (
@@ -56,12 +91,14 @@ class NewsDB:
                     ai_provider TEXT NOT NULL DEFAULT 'offline',
                     published_at TEXT DEFAULT '',
                     fetched_at TEXT NOT NULL,
+                    sent_at TEXT DEFAULT '',
                     bookmarked INTEGER NOT NULL DEFAULT 0,
                     version INTEGER NOT NULL DEFAULT 1,
                     is_custom INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_articles_fetched ON articles(fetched_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_articles_published ON articles(published_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_articles_sentiment ON articles(sentiment);
                 CREATE INDEX IF NOT EXISTS idx_articles_bookmarked ON articles(bookmarked);
 
@@ -76,8 +113,25 @@ class NewsDB:
                     sources_failed INTEGER NOT NULL DEFAULT 0,
                     details TEXT DEFAULT '{}'
                 );
+
+                CREATE TABLE IF NOT EXISTS subscribers (
+                    id TEXT PRIMARY KEY,
+                    email TEXT NOT NULL UNIQUE,
+                    name TEXT NOT NULL DEFAULT '',
+                    editions TEXT NOT NULL DEFAULT '["ai","cybersecurity","crypto","chips","tech","carney_economy","carney_policy"]',
+                    active INTEGER NOT NULL DEFAULT 1,
+                    unsubscribe_token TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_subscribers_active ON subscribers(active);
                 """
             )
+            # Safe migration for existing databases created before sent_at existed
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(articles)").fetchall()}
+            if "sent_at" not in cols:
+                conn.execute("ALTER TABLE articles ADD COLUMN sent_at TEXT DEFAULT ''")
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
@@ -114,23 +168,38 @@ class NewsDB:
             return self._row_to_dict(row) if row else None
 
     def upsert_article(self, article: Dict[str, Any], force_update: bool = False) -> Dict[str, Any]:
-        """Insert a new article or optionally bump version if re-analyzed."""
-        existing = self.get_by_url(article["url"]) or self.get_by_hash(article["content_hash"])
+        """Atomically insert a new article or bump version if re-analyzed."""
         now = _utc_now()
-
-        if existing and not force_update:
-            return {"article": existing, "created": False}
-
         key_points_json = json.dumps(article.get("key_points", []), ensure_ascii=False)
         topics_json = json.dumps(article.get("topics", ["tech"]), ensure_ascii=False)
         scores = article.get("sentiment_scores", {})
 
-        if existing and force_update:
-            new_version = int(existing.get("version", 1)) + 1
-            with self.connect() as conn:
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing_row = conn.execute(
+                "SELECT * FROM articles WHERE url = ? OR content_hash = ? LIMIT 1",
+                (article["url"], article["content_hash"]),
+            ).fetchone()
+
+            if existing_row and not force_update:
+                return {"article": self._row_to_dict(existing_row), "created": False}
+
+            if existing_row and force_update:
+                existing = self._row_to_dict(existing_row)
+                new_version = int(existing.get("version", 1)) + 1
+                new_hash = article.get("content_hash") or existing["content_hash"]
+                if new_hash != existing["content_hash"]:
+                    conflict = conn.execute(
+                        "SELECT id FROM articles WHERE content_hash = ? AND id != ?",
+                        (new_hash, existing["id"]),
+                    ).fetchone()
+                    if conflict:
+                        new_hash = existing["content_hash"]
+
                 conn.execute(
                     """
                     UPDATE articles SET
+                        content_hash = ?,
                         title_zh = ?,
                         title_en = ?,
                         original_text = ?,
@@ -148,6 +217,7 @@ class NewsDB:
                     WHERE id = ?
                     """,
                     (
+                        new_hash,
                         article["title_zh"],
                         article.get("title_en", ""),
                         article["original_text"],
@@ -165,17 +235,23 @@ class NewsDB:
                         existing["id"],
                     ),
                 )
-            return {"article": self.get_by_id(existing["id"]), "created": False, "updated": True}
+                updated_row = conn.execute(
+                    "SELECT * FROM articles WHERE id = ?", (existing["id"],)
+                ).fetchone()
+                return {
+                    "article": self._row_to_dict(updated_row),
+                    "created": False,
+                    "updated": True,
+                }
 
-        with self.connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO articles (
                     content_hash, url, source_id, source_name, title_zh, title_en,
                     original_text, summary_zh, summary_en, key_points, topics,
                     sentiment, positive_val, neutral_val, negative_val,
-                    ai_provider, published_at, fetched_at, bookmarked, version, is_custom
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ai_provider, published_at, fetched_at, sent_at, bookmarked, version, is_custom
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
                 """,
                 (
                     article["content_hash"],
@@ -201,8 +277,23 @@ class NewsDB:
                     1 if article.get("is_custom") else 0,
                 ),
             )
-            new_id = cur.lastrowid
-        return {"article": self.get_by_id(new_id), "created": True}
+            new_row = conn.execute(
+                "SELECT * FROM articles WHERE id = ?", (cur.lastrowid,)
+            ).fetchone()
+            return {"article": self._row_to_dict(new_row), "created": True}
+
+    def mark_articles_sent(self, article_ids: List[int]) -> None:
+        """Record UTC timestamp when articles were delivered in a daily email digest."""
+        ids = [int(i) for i in article_ids if i is not None]
+        if not ids:
+            return
+        now = _utc_now()
+        placeholders = ",".join("?" for _ in ids)
+        with self.connect() as conn:
+            conn.execute(
+                f"UPDATE articles SET sent_at = ? WHERE id IN ({placeholders})",
+                [now, *ids],
+            )
 
     def list_articles(
         self,
@@ -211,6 +302,8 @@ class NewsDB:
         source_id: Optional[str] = None,
         query: Optional[str] = None,
         bookmarked_only: bool = False,
+        exclude_sent_within_hours: Optional[int] = None,
+        order_by: str = "fetched",
         limit: int = 50,
         offset: int = 0,
     ) -> List[Dict[str, Any]]:
@@ -218,8 +311,10 @@ class NewsDB:
         params: List[Any] = []
 
         if topic and topic != "all":
-            clauses.append("topics LIKE ?")
-            params.append(f'%"{topic}"%')
+            clauses.append(
+                "EXISTS (SELECT 1 FROM json_each(articles.topics) WHERE json_each.value = ?)"
+            )
+            params.append(topic)
         if sentiment and sentiment != "all":
             clauses.append("sentiment = ?")
             params.append(sentiment)
@@ -228,18 +323,31 @@ class NewsDB:
             params.append(source_id)
         if bookmarked_only:
             clauses.append("bookmarked = 1")
+        if exclude_sent_within_hours is not None and exclude_sent_within_hours > 0:
+            cutoff = (
+                datetime.now(timezone.utc) - timedelta(hours=exclude_sent_within_hours)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            clauses.append("(sent_at IS NULL OR sent_at = '' OR sent_at < ?)")
+            params.append(cutoff)
         if query:
-            like = f"%{query.strip()}%"
+            like = f"%{_escape_like(query.strip())}%"
             clauses.append(
-                "(title_zh LIKE ? OR title_en LIKE ? OR summary_zh LIKE ? OR summary_en LIKE ? OR original_text LIKE ?)"
+                "(title_zh LIKE ? ESCAPE '\\' OR title_en LIKE ? ESCAPE '\\' "
+                "OR summary_zh LIKE ? ESCAPE '\\' OR summary_en LIKE ? ESCAPE '\\' "
+                "OR original_text LIKE ? ESCAPE '\\')"
             )
             params.extend([like, like, like, like, like])
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order_sql = (
+            "ORDER BY published_at DESC, fetched_at DESC, id DESC"
+            if order_by == "published"
+            else "ORDER BY fetched_at DESC, id DESC"
+        )
         sql = f"""
             SELECT * FROM articles
             {where_sql}
-            ORDER BY fetched_at DESC, id DESC
+            {order_sql}
             LIMIT ? OFFSET ?
         """
         params.extend([limit, offset])
@@ -249,13 +357,15 @@ class NewsDB:
             return [self._row_to_dict(r) for r in rows]
 
     def toggle_bookmark(self, article_id: int) -> Optional[Dict[str, Any]]:
-        existing = self.get_by_id(article_id)
-        if not existing:
-            return None
-        new_val = 0 if existing["bookmarked"] else 1
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT bookmarked FROM articles WHERE id = ?", (article_id,)).fetchone()
+            if not row:
+                return None
+            new_val = 0 if row["bookmarked"] else 1
             conn.execute("UPDATE articles SET bookmarked = ? WHERE id = ?", (new_val, article_id))
-        return self.get_by_id(article_id)
+            updated = conn.execute("SELECT * FROM articles WHERE id = ?", (article_id,)).fetchone()
+            return self._row_to_dict(updated) if updated else None
 
     def delete_article(self, article_id: int) -> bool:
         with self.connect() as conn:

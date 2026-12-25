@@ -1,10 +1,10 @@
-"""Chinese & English web article scraper (upgraded from TL-DR's scraper.py)."""
+"""Chinese & English web article scraper with SSRF and response-size protections."""
 
 import ipaddress
 import re
 import socket
-from typing import Dict, Optional
-from urllib.parse import urlparse
+from typing import Dict, Optional, Tuple
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -25,33 +25,132 @@ NOISE_TAGS = [
     "header", "aside", "form", "button", "advertisement",
 ]
 
+_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+
 
 def is_valid_url(text: str) -> bool:
-    """Return True if text looks like an http(s) URL."""
-    if not text or "\n" in text.strip():
+    """Return True if text looks like an http(s) URL without control characters."""
+    if not text:
         return False
-    parsed = urlparse(text.strip())
-    return parsed.scheme in ("http", "https") and bool(parsed.netloc) and "." in parsed.netloc
+    cleaned = text.strip()
+    if any(ch in cleaned for ch in ("\n", "\r", "\t", " ")):
+        return False
+    parsed = urlparse(cleaned)
+    hostname = parsed.hostname
+    if parsed.scheme not in ("http", "https") or not hostname:
+        return False
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        return "." in hostname and not hostname.startswith(".")
+
+
+def _is_public_ip(ip_obj: ipaddress._BaseAddress) -> bool:
+    """Return True only for globally routable unicast IP addresses."""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    return (
+        ip_obj.is_global
+        and not ip_obj.is_private
+        and not ip_obj.is_loopback
+        and not ip_obj.is_link_local
+        and not ip_obj.is_multicast
+        and not ip_obj.is_reserved
+        and not ip_obj.is_unspecified
+    )
 
 
 def _is_safe_public_host(url: str) -> bool:
-    """Prevent SSRF against localhost / private LAN addresses."""
+    """Prevent SSRF against localhost, link-local, metadata, or private LAN addresses.
+
+    Fails closed on resolution or parsing errors.
+    """
     try:
-        hostname = urlparse(url).hostname
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return False
+        hostname = (parsed.hostname or "").strip().lower().rstrip(".")
         if not hostname:
             return False
-        if hostname.lower() in ("localhost", "127.0.0.1", "::1"):
+        if hostname in ("localhost", "127.0.0.1", "::1") or hostname.endswith((".localhost", ".local", ".internal")):
             return False
-        infos = socket.getaddrinfo(hostname, None)
+
+        try:
+            ip = ipaddress.ip_address(hostname)
+            return _is_public_ip(ip)
+        except ValueError:
+            pass
+
+        infos = socket.getaddrinfo(hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        if not infos:
+            return False
         for info in infos:
-            ip_str = info[4][0]
+            ip_str = info[4][0].split("%")[0]
             ip = ipaddress.ip_address(ip_str)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            if not _is_public_ip(ip):
                 return False
         return True
     except Exception:
-        # Allow DNS failures to be surfaced cleanly by requests
-        return True
+        return False
+
+
+def safe_http_get(
+    url: str,
+    *,
+    timeout: Optional[int] = None,
+    max_bytes: Optional[int] = None,
+    max_redirects: int = 5,
+    headers: Optional[Dict[str, str]] = None,
+    session: Optional[requests.Session] = None,
+) -> Tuple[str, bytes, Dict[str, str]]:
+    """Fetch a URL while validating every redirect hop against SSRF and enforcing a size cap."""
+    current_url = url.strip()
+    limit_bytes = max_bytes if max_bytes is not None else Config.MAX_RESPONSE_BYTES
+    req_timeout = timeout or Config.REQUEST_TIMEOUT
+    req_headers = headers or DEFAULT_HEADERS
+    client = session or requests
+
+    for _ in range(max_redirects + 1):
+        if not is_valid_url(current_url):
+            raise ValueError(f"Invalid URL: {current_url}")
+        if not _is_safe_public_host(current_url):
+            raise ValueError("Refusing to fetch private, local, or unresolvable network address.")
+
+        with client.get(
+            current_url,
+            headers=req_headers,
+            timeout=req_timeout,
+            allow_redirects=False,
+            stream=True,
+        ) as res:
+            if res.status_code in _REDIRECT_STATUSES and res.headers.get("Location"):
+                current_url = urljoin(current_url, res.headers["Location"].strip())
+                continue
+
+            res.raise_for_status()
+            content_length = res.headers.get("Content-Length")
+            if content_length:
+                try:
+                    if int(content_length) > limit_bytes:
+                        raise ValueError("Response exceeds maximum allowed size.")
+                except ValueError as exc:
+                    if "maximum allowed size" in str(exc):
+                        raise
+
+            chunks = []
+            total = 0
+            for chunk in res.iter_content(chunk_size=16384):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > limit_bytes:
+                    raise ValueError("Response exceeds maximum allowed size.")
+                chunks.append(chunk)
+
+            return current_url, b"".join(chunks), dict(res.headers)
+
+    raise ValueError(f"Too many redirects (>{max_redirects}) while fetching URL.")
 
 
 def clean_html_text(html_or_text: str) -> str:
@@ -72,35 +171,45 @@ def clean_html_text(html_or_text: str) -> str:
     return "\n".join(lines)
 
 
-def _decode_response(res: requests.Response) -> str:
-    """Properly decode Chinese web pages (UTF-8, GB18030, GBK)."""
-    content_type = res.headers.get("Content-Type", "").lower()
-    if "charset=" in content_type:
-        return res.text
-    apparent = (res.apparent_encoding or "utf-8").lower()
-    if apparent in ("gb2312", "gbk"):
-        apparent = "gb18030"
-    res.encoding = apparent
-    return res.text
+def _decode_bytes(raw_bytes: bytes, content_type: str = "") -> str:
+    """Properly decode Chinese & English web pages (UTF-8, GB18030, GBK)."""
+    ct_lower = (content_type or "").lower()
+    m = re.search(r"charset=([^\s;\"']+)", ct_lower)
+    if m:
+        charset = m.group(1).strip().lower()
+        if charset in ("gb2312", "gbk"):
+            charset = "gb18030"
+        try:
+            return raw_bytes.decode(charset, errors="replace")
+        except LookupError:
+            pass
+
+    # Check HTML meta charset tag in the head bytes
+    head_sample = raw_bytes[:2048].decode("ascii", errors="ignore").lower()
+    m_meta = re.search(r"charset=[\"']?([a-z0-9_\-]+)", head_sample)
+    if m_meta:
+        charset = m_meta.group(1).strip().lower()
+        if charset in ("gb2312", "gbk"):
+            charset = "gb18030"
+        try:
+            return raw_bytes.decode(charset, errors="strict")
+        except (LookupError, UnicodeDecodeError):
+            pass
+
+    for enc in ("utf-8", "gb18030"):
+        try:
+            return raw_bytes.decode(enc, errors="strict")
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("utf-8", errors="replace")
 
 
 def scrape_url(url: str, timeout: Optional[int] = None) -> Dict[str, str]:
     """Fetch a webpage and extract its title and main readable content."""
-    url = url.strip()
-    if not is_valid_url(url):
-        raise ValueError(f"Invalid URL: {url}")
-    if not _is_safe_public_host(url):
-        raise ValueError("Refusing to fetch private or local network address.")
-
-    res = requests.get(
-        url,
-        headers=DEFAULT_HEADERS,
-        timeout=timeout or Config.REQUEST_TIMEOUT,
-        allow_redirects=True,
-    )
-    res.raise_for_status()
-    html = _decode_response(res)
-    soup = BeautifulSoup(html, "html.parser")
+    final_url, raw_bytes, resp_headers = safe_http_get(url, timeout=timeout)
+    content_type = resp_headers.get("Content-Type") or resp_headers.get("content-type") or ""
+    html_text = _decode_bytes(raw_bytes, content_type)
+    soup = BeautifulSoup(html_text, "html.parser")
 
     # Extract title before decomposing tags
     title = ""
@@ -147,7 +256,7 @@ def scrape_url(url: str, timeout: Optional[int] = None) -> Dict[str, str]:
         raise ValueError("Could not extract readable text from the page.")
 
     return {
-        "url": res.url,
-        "title": title or urlparse(url).netloc,
+        "url": final_url,
+        "title": title or urlparse(final_url).netloc,
         "content": content,
     }
